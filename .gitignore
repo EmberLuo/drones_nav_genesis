@@ -26,6 +26,7 @@ logs/
 runs/
 outputs/
 wandb/
+lidar_benchmark_results_*/
 
 # Checkpoints / models
 *.pt
@@ -45,3 +46,5 @@ wandb/
 
 # Third-party
 rsl_rl/
+LidarSensor/LidarSensor/example/
+LidarSensor/LidarSensor/resources/
