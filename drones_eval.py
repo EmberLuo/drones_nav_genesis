@@ -3,7 +3,7 @@ import pickle
 from pathlib import Path
 
 import torch
-from envs.scenario1_env import HoverEnv
+from envs.hover_env import HoverEnv
 from rsl_rl.rsl_rl.runners import OnPolicyRunner
 
 import genesis as gs
