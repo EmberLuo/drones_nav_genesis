@@ -130,6 +130,10 @@ class HoverEnv(CoreMixin, ObstacleMixin, LidarMixin, RewardMixin):
             ),
         )
 
+        # ===== Initialize dynamic obstacles BEFORE building scene =====
+        self._setup_dynamic_obstacles()
+        # ========================================================
+
         self.scene.build(n_envs=num_envs)
         self._randomize_obstacles(torch.arange(self.num_envs, device=self.device, dtype=gs.tc_int))
 
@@ -206,6 +210,11 @@ class HoverEnv(CoreMixin, ObstacleMixin, LidarMixin, RewardMixin):
             self.target.set_pos(self.commands, zero_velocity=True, envs_idx=list(range(self.num_envs)))
         self.scene.step()
 
+        # ===== Dynamic obstacle update (physics synchronized) =====
+        if hasattr(self, 'dyn_obs_entities') and getattr(self, 'enable_dynamic_obstacles', False):
+            self.move_dynamic_obstacle()
+        # ========================================================
+
         self.episode_length_buf += 1
         self.last_base_pos[:] = self.base_pos[:]
         self.base_pos[:] = self.drone.get_pos()
@@ -221,6 +230,9 @@ class HoverEnv(CoreMixin, ObstacleMixin, LidarMixin, RewardMixin):
         envs_idx = self._at_target()
         self._resample_commands(envs_idx)
 
+        # Check collision with dynamic obstacles
+        dyn_obs_collision = self._check_dyn_obs_collision()
+
         self.crash_condition = (
             (torch.abs(self.base_euler[:, 1]) > self.env_cfg["termination_if_pitch_greater_than"])
             | (torch.abs(self.base_euler[:, 0]) > self.env_cfg["termination_if_roll_greater_than"])
@@ -228,6 +240,7 @@ class HoverEnv(CoreMixin, ObstacleMixin, LidarMixin, RewardMixin):
             | (torch.abs(self.rel_pos[:, 1]) > self.env_cfg["termination_if_y_greater_than"])
             | (torch.abs(self.rel_pos[:, 2]) > self.env_cfg["termination_if_z_greater_than"])
             | (self.base_pos[:, 2] < self.env_cfg["termination_if_close_to_ground"])
+            | dyn_obs_collision  # Collision with dynamic obstacles
         )
         self.reset_buf = (self.episode_length_buf > self.max_episode_length) | self.crash_condition
 

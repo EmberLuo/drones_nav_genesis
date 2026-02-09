@@ -6,6 +6,178 @@ from envs.scenario.core import gs_rand_float
 
 
 class ObstacleMixin:
+    # ==================== Dynamic Obstacle Methods ====================
+
+    def _compute_box_local_vertices(self, width: float, depth: float, height: float) -> np.ndarray:
+        """Compute local vertices for a box (8 vertices)."""
+        hw, hd, hh = width / 2, depth / 2, height / 2
+        vertices = np.array([
+            [-hw, -hd, -hh], [hw, -hd, -hh], [hw, hd, -hh], [-hw, hd, -hh],
+            [-hw, -hd, hh],  [hw, -hd, hh],  [hw, hd, hh],  [-hw, hd, hh],
+        ], dtype=np.float32)
+        return vertices
+
+    def _setup_dynamic_obstacles(self):
+        """Initialize dynamic obstacles.
+
+        Note: Must be called BEFORE scene.build().
+        """
+        self.dyn_obs_cfg = self.obs_cfg.get("dyn_obs_cfg", {})
+        self.enable_dynamic_obstacles = self.dyn_obs_cfg.get("enable", False)
+        
+        if not self.enable_dynamic_obstacles:
+            self.num_obstacles = 0
+            return
+
+        self.num_obstacles = self.dyn_obs_cfg.get("num_obstacles", 40)
+        self.obs_sizes = self.dyn_obs_cfg.get("obs_size_categories", [0.25, 0.50, 0.75, 1.00])
+        self.obs_height_3d = self.dyn_obs_cfg.get("obs_height_3d", 1.0)
+        self.obs_height_2d = self.dyn_obs_cfg.get("obs_height_2d", 5.0)
+        self.obs_z_2d = self.dyn_obs_cfg.get("obs_z_2d", 2.5)
+
+        self.dyn_obs_entities = []
+        self.dyn_obs_sizes = []        # (width, width, height)
+        self.dyn_obs_is_2d = []        # Whether obstacle is 2D type
+        self.dyn_obs_local_verts = []  # Local mesh vertices for each obstacle
+        self.dyn_obs_local_verts_torch = []  # Local vertices on device for fast updates
+        self.dyn_obs_init_pos = []     # Initial positions for state tensor
+
+        for i in range(self.num_obstacles):
+            # Determine category
+            category_idx = i // 5         # 5 obstacles per category
+            size_idx = category_idx % 4   # 0-3 width categories
+            is_2d = category_idx >= 4    # Categories 4-7 are 2D
+
+            width = self.obs_sizes[size_idx]
+            height = self.obs_height_2d if is_2d else self.obs_height_3d
+
+            # Random initial position
+            x = (torch.rand(1) * 6 - 3).item()
+            y = (torch.rand(1) * 6 - 3).item()
+            z = self.obs_z_2d if is_2d else (torch.rand(1) * 1.5 + 0.5).item()
+
+            # Store initial position for state tensor
+            self.dyn_obs_init_pos.append([x, y, z])
+
+            # Create Genesis Box entity
+            entity = self.scene.add_entity(
+                morph=gs.morphs.Box(
+                    pos=(x, y, z),
+                    size=(width, width, height),
+                ),
+                material=gs.materials.Rigid(),
+                surface=gs.surfaces.Default(color=(0.8, 0.2, 0.2)),
+            )
+
+            # Store local mesh vertices
+            local_verts = self._compute_box_local_vertices(width, width, height)
+
+            self.dyn_obs_entities.append(entity)
+            self.dyn_obs_sizes.append((width, width, height))
+            self.dyn_obs_is_2d.append(is_2d)
+            self.dyn_obs_local_verts.append(local_verts)
+            self.dyn_obs_local_verts_torch.append(
+                torch.tensor(local_verts, device=self.device, dtype=torch.float32)
+            )
+
+        # Initialize state tensors
+        self.dyn_obs_state = torch.zeros(self.num_obstacles, 13, device=self.device)
+        self.dyn_obs_goal = torch.zeros(self.num_obstacles, 3, device=self.device)
+        self.dyn_obs_vel = torch.zeros(self.num_obstacles, 3, device=self.device)
+        self.dyn_obs_step_count = 0
+
+        # Fill state tensor with initial positions
+        for i, pos in enumerate(self.dyn_obs_init_pos):
+            self.dyn_obs_state[i, :3] = torch.tensor(pos, device=self.device)
+            self.dyn_obs_goal[i] = self.dyn_obs_state[i, :3]
+
+        if self.dyn_obs_local_verts_torch:
+            self.dyn_obs_local_verts_torch = torch.stack(self.dyn_obs_local_verts_torch, dim=0)
+
+        print(f"Initialized {self.num_obstacles} dynamic obstacles")
+
+    def move_dynamic_obstacle(self):
+        """Goal-directed random movement (physics synchronized)."""
+        if not getattr(self, 'enable_dynamic_obstacles', False) or self.num_obstacles == 0:
+            return
+
+        # Step 1: Check if obstacles need new goals
+        goal_dist = torch.norm(self.dyn_obs_state[:, :3] - self.dyn_obs_goal, dim=1)
+        need_new_goal = goal_dist < self.dyn_obs_cfg.get("goal_change_threshold", 0.5)
+
+        if need_new_goal.sum() > 0:
+            local_range = self.dyn_obs_cfg.get("local_range", [3.0, 3.0, 1.5])
+            new_goals = torch.zeros(need_new_goal.sum(), 3, device=self.device)
+
+            new_goals[:, 0] = torch.rand(need_new_goal.sum(), device=self.device) * 2 * local_range[0] - local_range[0]
+            new_goals[:, 1] = torch.rand(need_new_goal.sum(), device=self.device) * 2 * local_range[1] - local_range[1]
+
+            for j, idx in enumerate(torch.where(need_new_goal)[0]):
+                if self.dyn_obs_is_2d[idx]:
+                    new_goals[j, 2] = self.obs_z_2d
+                else:
+                    new_goals[j, 2] = torch.rand(1, device=self.device) * local_range[2] + 0.5
+
+            self.dyn_obs_goal[need_new_goal] = new_goals
+
+        # Step 2: Update velocity every N seconds
+        interval_steps = int(self.dyn_obs_cfg.get("vel_update_interval", 2.0) / self.dt)
+        if self.dyn_obs_step_count % interval_steps == 0:
+            vel_range = self.dyn_obs_cfg.get("vel_range", [0.5, 1.0])
+            vel_norms = torch.rand(self.num_obstacles, 1, device=self.device)
+            vel_norms = vel_norms * (vel_range[1] - vel_range[0]) + vel_range[0]
+
+            direction = (self.dyn_obs_goal - self.dyn_obs_state[:, :3])
+            norm = torch.norm(direction, dim=1, keepdim=True).clamp(min=1e-6)
+            self.dyn_obs_vel = vel_norms * (direction / norm)
+
+        # Step 3: Update positions
+        self.dyn_obs_state[:, :3] += self.dyn_obs_vel * self.dt
+
+        # 2D obstacles have fixed Z
+        for i in range(self.num_obstacles):
+            if self.dyn_obs_is_2d[i]:
+                self.dyn_obs_state[i, 2] = self.obs_z_2d
+
+        # Step 4: Sync to Genesis entities
+        for i, entity in enumerate(self.dyn_obs_entities):
+            x, y, z = self.dyn_obs_state[i, :3].cpu().numpy()
+            entity.set_pos([x, y, z])
+
+        self.dyn_obs_step_count += 1
+
+    def _check_dyn_obs_collision(self) -> torch.Tensor:
+        """Check collision between drone and dynamic obstacles.
+
+        Returns:
+            collision_mask: bool tensor of shape (num_envs,)
+        """
+        if not getattr(self, 'enable_dynamic_obstacles', False) or self.num_obstacles == 0:
+            return torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+
+        # Drone positions: (num_envs, 3)
+        drone_pos = self.base_pos  # Use base position
+
+        # Obstacle positions: (num_obstacles, 3)
+        obs_pos = self.dyn_obs_state[:, :3]  # (num_obstacles, 3)
+
+        # Compute distances: for each env, find min distance to any obstacle
+        # Shape: (num_envs, num_obstacles)
+        distances = torch.cdist(drone_pos, obs_pos)
+
+        # Get minimum distance for each environment
+        min_distances, _ = distances.min(dim=1)
+
+        # Collision threshold: obstacle half-diagonal + drone radius
+        avg_obs_half_size = 0.3  # Approximate average
+        drone_radius = 0.2  # Approximate drone radius
+
+        collision_threshold = avg_obs_half_size + drone_radius
+        collision_mask = min_distances < collision_threshold
+
+        return collision_mask
+
+    # ==================== Static Obstacle Methods ====================
     def _add_random_obstacles(self):
         if not self.enable_random_obstacles or self.num_random_obstacles <= 0:
             return

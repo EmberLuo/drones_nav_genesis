@@ -41,6 +41,19 @@ obs_cfg:
     lin_vel_xy: 0.1
     lin_vel_z: 0.3
     ang_vel_yaw: 0.3183098861837907
+  
+  # Dynamic obstacles configuration
+  dyn_obs_cfg:
+    enable: True
+    num_obstacles: 8
+    obs_size_categories: [0.25, 0.50, 0.75, 1.00]
+    obs_height_3d: 1.0
+    obs_height_2d: 5.0
+    obs_z_2d: 2.5
+    goal_change_threshold: 0.5
+    local_range: [3.0, 3.0, 1.5]
+    vel_update_interval: 2.0
+    vel_range: [0.5, 1.0]
 
 reward_cfg:
   yaw_lambda: -10.0 

@@ -97,6 +97,7 @@ class LidarMixin:
         faces_parts.append(ground_faces)
         vertex_offset += ground_vertices.shape[0]
 
+        # Static obstacles
         num_obstacles = int(self.obstacle_sizes.shape[0])
         if num_obstacles > 0:
             obstacle_sizes = self.obstacle_sizes.detach().cpu().numpy()
@@ -105,6 +106,19 @@ class LidarMixin:
                 box_vertices, box_faces = self._build_box_mesh(
                     center_xyz=obstacle_positions[obstacle_idx],
                     size_xyz=obstacle_sizes[obstacle_idx],
+                )
+                vertices_parts.append(box_vertices)
+                faces_parts.append(box_faces + vertex_offset)
+                vertex_offset += box_vertices.shape[0]
+
+        # Dynamic obstacles
+        if getattr(self, 'enable_dynamic_obstacles', False) and getattr(self, 'num_obstacles', 0) > 0:
+            for i in range(self.num_obstacles):
+                pos = self.dyn_obs_state[i, :3].cpu().numpy()
+                size = self.dyn_obs_sizes[i]
+                box_vertices, box_faces = self._build_box_mesh(
+                    center_xyz=pos,
+                    size_xyz=size,
                 )
                 vertices_parts.append(box_vertices)
                 faces_parts.append(box_faces + vertex_offset)
@@ -124,6 +138,8 @@ class LidarMixin:
             requires_grad=False,
             dtype=torch.float32,
         )
+        # Save vertex tensor for dynamic updates
+        self._lidar_vertex_tensor = vertex_tensor
         vertex_vec3_array = wp.from_torch(vertex_tensor, dtype=wp.vec3)
         face_indices = wp.from_numpy(
             faces.flatten(),
@@ -192,6 +208,7 @@ class LidarMixin:
         if not self._env_ids_include_zero(env_ids):
             return
 
+        # Rebuild with current dynamic obstacle positions
         vertices, faces = self._build_lidar_vertices_faces_env0()
         self.lidar_wp_mesh, mesh_ids = self._create_warp_mesh_from_vertices_faces(vertices, faces)
 
@@ -200,9 +217,45 @@ class LidarMixin:
         self.lidar_sensor.graph = None
         self.lidar_sensor.capture()
 
+    def _update_lidar_mesh(self):
+        """Update Warp mesh vertices with current dynamic obstacle positions.
+
+        This updates the mesh to reflect current dynamic obstacle positions
+        and refits the BVH for accurate ray casting.
+        """
+        if self.lidar_sensor is None or self.lidar_wp_mesh is None:
+            return
+
+        if not getattr(self, 'enable_dynamic_obstacles', False) or self.num_obstacles == 0:
+            return
+
+        if not hasattr(self, '_lidar_vertex_tensor') or self._lidar_vertex_tensor is None:
+            return
+
+        # Update dynamic obstacle vertices
+        # Vertex offset: ground (4 vertices) + static obstacles
+        num_static_verts = 4
+        num_static_obstacles = int(self.obstacle_sizes.shape[0])
+        num_static_verts += num_static_obstacles * 8
+
+        for i in range(self.num_obstacles):
+            pos = self.dyn_obs_state[i, :3]
+            local_verts = self.dyn_obs_local_verts_torch[i]
+            world_verts = local_verts + pos.unsqueeze(0)
+
+            # Vertex indices for dynamic obstacle i
+            vert_offset = num_static_verts + i * 8
+            self._lidar_vertex_tensor[vert_offset:vert_offset + 8] = world_verts
+
+        # Refit BVH to updated vertices
+        self.lidar_wp_mesh.refit()
+
     def _update_and_visualize_lidar(self):
         if self.lidar_sensor is None:
             return
+
+        # Update dynamic obstacle mesh positions first
+        self._update_lidar_mesh()
 
         base_pos = self.base_pos[0:1]
         base_quat = self.base_quat[0:1]
