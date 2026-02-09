@@ -46,5 +46,3 @@ lidar_benchmark_results_*/
 
 # Third-party
 rsl_rl/
-LidarSensor/LidarSensor/example/
-LidarSensor/LidarSensor/resources/
