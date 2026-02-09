@@ -53,6 +53,5 @@ lidar_benchmark_results_*/
 .ruff_cache/
 
 # Third-party
-rsl_rl/
 LidarSensor/LidarSensor/resources/
 LidarSensor/LidarSensor/example/

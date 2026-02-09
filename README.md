@@ -1,17 +1,94 @@
 # DRONES_NAV_GENESIS
 
-Install Genesis：
+A drone navigation project using Genesis simulator and reinforcement learning.
+
+## Environment Setup
+
+### 1. Create Conda Environment
 
 ```bash
-conda create -n $your_name$ python=3.11
-pip install genesis-world
+# Create a new conda environment with Python 3.11
+conda create -n drones_nav python=3.11
+conda activate drones_nav
 ```
 
-Install rsl_rl：
+### 2. Install Genesis
 
 ```bash
-git clone https://github.com/leggedrobotics/rsl_rl
-cd rsl_rl
-git checkout v1.0.2
+pip install genesis-world==0.3.13
+```
+
+### 3. Install LidarSensor
+
+LidarSensor provides the LiDAR sensor implementation for obstacle detection.
+
+```bash
+# Install required dependencies
+pip install warp-lang[extras] taichi yourdfpy
+
+# Install LidarSensor in editable mode
+cd LidarSensor
 pip install -e .
+```
+
+### 4. Install navrl_rl
+
+navrl_rl is a TensorDict/TorchRL-based PPO implementation for reinforcement learning training.
+
+#### Option A: One-click Install (Recommended)
+
+```bash
+bash navrl_rl/scripts/install_navrl_rl.sh
+```
+
+#### Option B: Manual Install
+
+```bash
+# 1. Build and install tensordict C++ extension
+pip install --no-deps --force-reinstall navrl_rl/vendor/tensordict
+
+# 2. Build and install torchrl C++ extension
+pip install --no-deps --force-reinstall navrl_rl/vendor/rl
+
+# 3. Install navrl_rl itself
+pip install -e navrl_rl
+```
+
+### 5. Verify Installation
+
+```bash
+# Verify tensordict and torchrl installation
+python -c "import tensordict, torchrl; import tensordict._tensordict; import torchrl._torchrl; print('OK')"
+
+# Run minimal training example
+python -m navrl_rl.examples.train_minimal
+```
+
+## Project Structure
+
+```text
+drones_nav_genesis/
+├── drones_train.py      # Main training script
+├── drones_eval.py       # Evaluation script
+├── envs/                # Environment definitions
+├── navrl_rl/            # RL training library
+│   ├── navrl_rl/        # Core library
+│   ├── examples/        # Usage examples
+│   └── scripts/        # Installation scripts
+├── LidarSensor/         # LiDAR sensor implementation
+└── logs/                # Training logs and checkpoints
+```
+
+## Quick Start
+
+### Training
+
+```bash
+python drones_train.py -e experiment_name -B 1024 --max_iterations 800
+```
+
+### Evaluation
+
+```bash
+python drones_eval.py -e experiment_name --ckpt 800
 ```

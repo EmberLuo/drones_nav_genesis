@@ -6,6 +6,16 @@ from envs.scenario.core import gs_rand_float
 
 
 class ObstacleMixin:
+    # ==================== Shared Map Strategy ====================
+
+    def _setup_shared_map_strategy(self):
+        """初始化共享地图策略配置。
+
+        navrl_rl 要求高并行训练时使用共享静态障碍物地图，
+        以确保 lidar 射线检测的一致性。
+        """
+        self.enable_shared_map = bool(self.env_cfg.get("enable_shared_map", True))
+
     # ==================== Dynamic Obstacle Methods ====================
 
     def _compute_box_local_vertices(self, width: float, depth: float, height: float) -> np.ndarray:
@@ -251,16 +261,51 @@ class ObstacleMixin:
         return px, py
 
     def _randomize_obstacles(self, envs_idx):
+        """随机化静态障碍物位置。
+
+        支持两种策略：
+        - 共享地图 (enable_shared_map=True): 所有环境使用相同的障碍物布局
+          确保 lidar 射线检测在高并行训练时的一致性
+        - 独立地图: 每个环境有独立的障碍物布局
+        """
         if len(self.obstacle_entities) == 0 or len(envs_idx) == 0:
             return
 
+        # 检查是否启用共享地图策略
+        use_shared_map = getattr(self, 'enable_shared_map', True)
+
         env_ids = envs_idx if isinstance(envs_idx, torch.Tensor) else torch.tensor(envs_idx, device=self.device, dtype=gs.tc_int)
 
-        for obstacle_idx, obstacle in enumerate(self.obstacle_entities):
-            size = self.obstacle_sizes[obstacle_idx]
-            half_size_xy = torch.maximum(size[0], size[1]) * 0.5
-            px, py = self._sample_obstacle_positions(env_ids, half_size_xy)
-            pz = torch.full((len(env_ids),), size[2] * 0.5, device=self.device, dtype=gs.tc_float)
-            pos = torch.stack((px, py, pz), dim=1)
-            obstacle.set_pos(pos, envs_idx=env_ids, zero_velocity=True)
-            self._obstacle_positions_env[obstacle_idx, env_ids, :] = pos
+        if use_shared_map and len(env_ids) > 0:
+            # ===== 共享地图策略：只为 env 0 生成随机位置，然后复制到所有环境 =====
+            # 首先检查是否已经为 env 0 生成过位置
+            if not hasattr(self, '_shared_obstacle_positions') or self._shared_obstacle_positions is None:
+                # 为 env 0 生成随机位置
+                env_0_id = torch.tensor([0], device=self.device, dtype=gs.tc_int)
+                self._shared_obstacle_positions = []
+
+                for obstacle_idx, obstacle in enumerate(self.obstacle_entities):
+                    size = self.obstacle_sizes[obstacle_idx]
+                    half_size_xy = torch.maximum(size[0], size[1]) * 0.5
+                    px, py = self._sample_obstacle_positions(env_0_id, half_size_xy)
+                    pz = torch.full((1,), size[2] * 0.5, device=self.device, dtype=gs.tc_float)
+                    pos = torch.stack((px, py, pz), dim=1)
+                    self._shared_obstacle_positions.append(pos)
+
+            # 将共享位置应用到所有环境
+            for obstacle_idx, obstacle in enumerate(self.obstacle_entities):
+                pos = self._shared_obstacle_positions[obstacle_idx]
+                # 复制到所有环境
+                pos_expanded = pos.expand(len(env_ids), -1)
+                obstacle.set_pos(pos_expanded, envs_idx=env_ids, zero_velocity=True)
+                self._obstacle_positions_env[obstacle_idx, env_ids, :] = pos_expanded
+        else:
+            # ===== 独立地图策略：每个环境有独立的障碍物布局 =====
+            for obstacle_idx, obstacle in enumerate(self.obstacle_entities):
+                size = self.obstacle_sizes[obstacle_idx]
+                half_size_xy = torch.maximum(size[0], size[1]) * 0.5
+                px, py = self._sample_obstacle_positions(env_ids, half_size_xy)
+                pz = torch.full((len(env_ids),), size[2] * 0.5, device=self.device, dtype=gs.tc_float)
+                pos = torch.stack((px, py, pz), dim=1)
+                obstacle.set_pos(pos, envs_idx=env_ids, zero_velocity=True)
+                self._obstacle_positions_env[obstacle_idx, env_ids, :] = pos

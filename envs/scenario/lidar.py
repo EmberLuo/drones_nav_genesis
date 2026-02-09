@@ -25,6 +25,15 @@ class LidarMixin:
             dim=1,
         )
 
+    def _ensure_lidar_available(self):
+        """确保 lidar 依赖可用，否则抛出明确错误。navrl_rl 要求严格真实 lidar 数据。"""
+        if not LIDAR_AVAILABLE:
+            raise RuntimeError(
+                "Lidar dependencies (warp, LidarSensor) are required for navrl_rl training. "
+                "Please install warp and LidarSensor package.\n"
+                "Install with: pip install warp LidarSensor"
+            )
+
     @staticmethod
     def _build_ground_mesh(half_extent):
         extent = float(half_extent)
@@ -159,9 +168,14 @@ class LidarMixin:
         return int(env_ids) == 0
 
     def _setup_lidar_sensor(self):
+        """初始化 lidar sensor。navrl_rl 要求严格真实 lidar，必须成功初始化。"""
+        # navrl_rl 要求严格真实 lidar，不可静默跳过
         if not LIDAR_AVAILABLE:
-            print("[HoverEnv] lidar dependencies are unavailable, skipping lidar visualization")
-            return
+            raise RuntimeError(
+                "Lidar dependencies (warp, LidarSensor) are required for navrl_rl training. "
+                "Please install warp and LidarSensor package.\n"
+                "Install with: pip install warp LidarSensor"
+            )
 
         try:
             wp.init()
@@ -184,8 +198,7 @@ class LidarMixin:
                 device=self.wp_device,
             )
         except Exception as exc:
-            print(f"[HoverEnv] failed to initialize lidar sensor: {exc}")
-            self.lidar_sensor = None
+            raise RuntimeError(f"[HoverEnv] failed to initialize lidar sensor: {exc}")
 
     def _create_lidar_env_data(self):
         vertices, faces = self._build_lidar_vertices_faces_env0()
