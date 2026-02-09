@@ -176,11 +176,11 @@ class HoverEnv:
 
         self.enable_lidar_vis = show_viewer and self.env_cfg.get("visualize_lidar", True)
         self.lidar_vis_stride = max(1, int(self.env_cfg.get("lidar_vis_stride", 2)))
-        self.lidar_max_points = int(self.env_cfg.get("lidar_max_points", 3000))
-        self.lidar_max_range = float(self.env_cfg.get("lidar_max_range", 20.0))
+        self.lidar_max_points = int(self.env_cfg.get("lidar_max_points", 200))
+        self.lidar_max_range = float(self.env_cfg.get("lidar_max_range", 30.0))
         self.lidar_point_radius = float(self.env_cfg.get("lidar_point_radius", 0.015))
         self.lidar_sensor_translation = torch.tensor(
-            self.env_cfg.get("lidar_sensor_translation", [0.10, 0.0, 0.03]),
+            self.env_cfg.get("lidar_sensor_translation", [0.0, 0.0, 0.05]),
             device=self.device,
             dtype=gs.tc_float,
         )

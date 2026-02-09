@@ -7,6 +7,14 @@ __pycache__/
 *.egg-info/
 .eggs/
 
+# C++
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+
 # Virtual envs
 .venv/
 venv/
@@ -46,3 +54,5 @@ lidar_benchmark_results_*/
 
 # Third-party
 rsl_rl/
+LidarSensor/LidarSensor/resources/
+LidarSensor/LidarSensor/example/
