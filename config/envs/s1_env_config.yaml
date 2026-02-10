@@ -56,14 +56,21 @@ obs_cfg:
     vel_range: [0.5, 1.0]
 
 reward_cfg:
-  yaw_lambda: -10.0 
+  yaw_lambda: -10.0
+  # Height range for penalty
+  height_range: [0.2, 4.0]
   reward_scales:
-    target: 10.0 
-    smooth: -0.0001 
-    yaw: 0.01 
+    target: 10.0
+    smooth: -0.01  # action smoothness penalty (negative = penalty)
+    safety_static: 1.0   # static obstacle safety reward (from lidar)
+    safety_dynamic: 1.0   # dynamic obstacle safety reward
+    vel: 1.0   # velocity reward (towards goal direction)
+    height_penalty: -8.0  # height out of range penalty (negative = penalty)
+    yaw: 0.01
     angular: -0.0002
     crash: -10.0
     upright: 1.0
+    base: 1.0  # base survival reward
 
 command_cfg:
   num_commands: 3 
