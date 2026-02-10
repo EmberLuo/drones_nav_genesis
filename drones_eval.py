@@ -29,6 +29,36 @@ def resolve_log_dir(exp_name: str) -> Path:
     )
 
 
+def find_latest_checkpoint(log_dir: Path) -> int:
+    """查找最新的 checkpoint iteration number。
+
+    Args:
+        log_dir: 日志目录
+
+    Returns:
+        最新的 iteration 编号
+    """
+    ckpt_files = list(log_dir.glob("model_*.pt"))
+    if not ckpt_files:
+        raise FileNotFoundError(f"No checkpoint files found in {log_dir}")
+
+    # 提取 iteration number 并排序
+    iterations = []
+    for f in ckpt_files:
+        try:
+            it = int(f.name.replace("model_", "").replace(".pt", ""))
+            iterations.append((it, f))
+        except ValueError:
+            continue
+
+    if not iterations:
+        raise FileNotFoundError(f"Cannot parse checkpoint files in {log_dir}")
+
+    # 返回最新的
+    latest_iter, _ = sorted(iterations, key=lambda x: x[0], reverse=True)[0]
+    return latest_iter
+
+
 def get_deterministic_action(policy, obs_td):
     """获取确定性动作（使用 Beta 分布的均值）。"""
     # 运行策略获取动作分布参数
@@ -60,8 +90,9 @@ def build_action_td(action: torch.Tensor, num_envs: int, device: str = "cuda:0")
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-e", "--exp_name", type=str, default="s1_waypoint_passing")
-    parser.add_argument("--ckpt", type=int, default=800)
+    parser.add_argument("--ckpt", type=int, default=-1, help="Checkpoint iteration number, -1 for latest")
     parser.add_argument("--record", action="store_true", default=False)
+    parser.add_argument("--num_episodes", type=int, default=0, help="Number of episodes to run, 0 for infinite loop")
     args = parser.parse_args()
 
     gs.init()
@@ -132,6 +163,8 @@ def main():
     runner = OnPolicyRunner(env_adapter, policy, runner_cfg)
 
     # 加载 checkpoint
+    if args.ckpt == -1:
+        args.ckpt = find_latest_checkpoint(log_dir)
     ckpt_path = log_dir / f"model_{args.ckpt}.pt"
     print(f"Loading checkpoint: {ckpt_path}")
     runner.load(str(ckpt_path))
@@ -143,31 +176,51 @@ def main():
         if args.record:
             env.cam.start_recording()
 
-        obs = env.reset()  # TensorDict
+        episode_count = 0
+        step_count = 0
 
-        for step in range(max_sim_step):
-            # 获取确定性动作
-            action = get_deterministic_action(policy, obs)
-
-            # 构造 action TensorDict
-            action_td = build_action_td(action, env.num_envs, "cuda:0")
-
-            # 执行 step
-            transition = env.step(action_td)
-
-            # 检查是否结束
-            if transition["next", "done"].item():
-                print(f"Episode terminated at step {step}")
+        while True:
+            # 如果指定了 episode 数量且达到则退出
+            if args.num_episodes > 0 and episode_count >= args.num_episodes:
                 break
 
-            obs = transition["next"]
+            episode_count += 1
+            step_count = 0
 
-            if args.record:
-                env.cam.render()
+            obs = env.reset()  # TensorDict
+
+            while step_count < max_sim_step:
+                # 获取确定性动作
+                action = get_deterministic_action(policy, obs)
+
+                # 构造 action TensorDict
+                action_td = build_action_td(action, env.num_envs, "cuda:0")
+
+                # 执行 step
+                transition = env.step(action_td)
+
+                # 检查是否结束
+                if transition["next", "done"].item():
+                    terminated = transition["next", "terminated"].item()
+                    truncated = transition["next", "truncated"].item()
+
+                    if terminated:
+                        print(f"Episode {episode_count}: crashed at step {step_count}")
+                    else:
+                        print(f"Episode {episode_count}: timeout at step {step_count}")
+                    break
+
+                step_count += 1
+                obs = transition["next"]
+
+                if args.record:
+                    env.cam.render()
 
         if args.record:
             env.cam.stop_recording(save_to_filename=str(log_dir / "video.mp4"), fps=env_cfg["max_visualize_FPS"])
             print(f"Video saved to {log_dir / 'video.mp4'}")
+
+        print(f"Completed {episode_count} episodes")
 
 
 if __name__ == "__main__":
