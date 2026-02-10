@@ -1,6 +1,7 @@
 import numpy as np
 import torch
 import genesis as gs
+import math
 
 from envs.scenario.core import gs_rand_float
 
@@ -52,6 +53,17 @@ class ObstacleMixin:
         self.dyn_obs_local_verts_torch = []  # Local vertices on device for fast updates
         self.dyn_obs_init_pos = []     # Initial positions for state tensor
 
+        # Configuration for spawn position sampling
+        # Use same clear radius as static obstacles, or default to 2.0m
+        dyn_obs_clear_radius = getattr(self, 'obstacle_clear_radius', 1.0)
+        dyn_obs_clear_margin = getattr(self, 'obstacle_clear_margin', 0.5)
+        # Add extra margin for dynamic obstacles since they move
+        dyn_obs_clear_total = dyn_obs_clear_radius + dyn_obs_clear_margin + 0.5
+        
+        # Spawn range for dynamic obstacles
+        spawn_x_range = getattr(self, 'obstacle_x_range', [-2.7, 2.7])
+        spawn_y_range = getattr(self, 'obstacle_y_range', [-2.7, 2.7])
+
         for i in range(self.num_obstacles):
             # Determine category
             category_idx = i // 5         # 5 obstacles per category
@@ -61,9 +73,11 @@ class ObstacleMixin:
             width = self.obs_sizes[size_idx]
             height = self.obs_height_2d if is_2d else self.obs_height_3d
 
-            # Random initial position
-            x = (torch.rand(1) * 6 - 3).item()
-            y = (torch.rand(1) * 6 - 3).item()
+            # Sample position avoiding spawn point (birth place)
+            x, y = self._sample_dyn_obs_position(
+                spawn_x_range, spawn_y_range, 
+                width * 0.5, dyn_obs_clear_total
+            )
             z = self.obs_z_2d if is_2d else (torch.rand(1) * 1.5 + 0.5).item()
 
             # Store initial position for state tensor
@@ -105,6 +119,46 @@ class ObstacleMixin:
             self.dyn_obs_local_verts_torch = torch.stack(self.dyn_obs_local_verts_torch, dim=0)
 
         print(f"Initialized {self.num_obstacles} dynamic obstacles")
+
+    def _sample_dyn_obs_position(self, x_range, y_range, half_size_xy, clear_radius):
+        """Sample a dynamic obstacle position avoiding the spawn point.
+        
+        Args:
+            x_range: [min, max] for x coordinate
+            y_range: [min, max] for y coordinate  
+            half_size_xy: half width of the obstacle (for collision checking)
+            clear_radius: minimum distance from spawn point
+            
+        Returns:
+            (x, y): sampled position tuple
+        """
+        keepout_radius = clear_radius + half_size_xy
+        keepout_sq = keepout_radius * keepout_radius
+        
+        max_attempts = 50
+        for _ in range(max_attempts):
+            x = torch.rand(1).item() * (x_range[1] - x_range[0]) + x_range[0]
+            y = torch.rand(1).item() * (y_range[1] - y_range[0]) + y_range[0]
+            
+            # Check distance from spawn point
+            dx = x - self.base_init_pos[0].item()
+            dy = y - self.base_init_pos[1].item()
+            dist_sq = dx * dx + dy * dy
+            
+            if dist_sq >= keepout_sq:
+                return x, y
+        
+        # If all attempts failed, push to the edge of keepout circle
+        # Sample random angle
+        angle = torch.rand(1).item() * 2 * 3.14159
+        x = self.base_init_pos[0].item() + keepout_radius * math.cos(angle)
+        y = self.base_init_pos[1].item() + keepout_radius * math.sin(angle)
+        
+        # Clamp to valid range
+        x = max(x_range[0], min(x_range[1], x))
+        y = max(y_range[0], min(y_range[1], y))
+        
+        return x, y
 
     def move_dynamic_obstacle(self):
         """Goal-directed random movement (physics synchronized)."""
@@ -155,6 +209,64 @@ class ObstacleMixin:
             entity.set_pos([x, y, z])
 
         self.dyn_obs_step_count += 1
+
+    def _reset_dynamic_obstacles(self):
+        """Reset all dynamic obstacles to new random positions, avoiding spawn point.
+        
+        Called during reset_idx to prevent obstacles from staying near the spawn point.
+        """
+        if not getattr(self, 'enable_dynamic_obstacles', False) or self.num_obstacles == 0:
+            return
+        
+        # Configuration for spawn position sampling
+        dyn_obs_clear_radius = getattr(self, 'obstacle_clear_radius', 1.0)
+        dyn_obs_clear_margin = getattr(self, 'obstacle_clear_margin', 0.5)
+        dyn_obs_clear_total = dyn_obs_clear_radius + dyn_obs_clear_margin + 0.5
+        
+        spawn_x_range = getattr(self, 'obstacle_x_range', [-2.7, 2.7])
+        spawn_y_range = getattr(self, 'obstacle_y_range', [-2.7, 2.7])
+        
+        # Reset each obstacle's position
+        for i in range(self.num_obstacles):
+            # Determine category
+            category_idx = i // 5
+            size_idx = category_idx % 4
+            is_2d = category_idx >= 4
+            
+            width = self.obs_sizes[size_idx]
+            
+            # Sample new position avoiding spawn point
+            x, y = self._sample_dyn_obs_position(
+                spawn_x_range, spawn_y_range,
+                width * 0.5, dyn_obs_clear_total
+            )
+            z = self.obs_z_2d if is_2d else (torch.rand(1) * 1.5 + 0.5).item()
+            
+            # Update state tensor
+            self.dyn_obs_state[i, :3] = torch.tensor([x, y, z], device=self.device)
+            
+            # Reset velocity
+            self.dyn_obs_vel[i] = 0.0
+            
+            # Set new goal (nearby to avoid immediate large movement)
+            local_range = self.dyn_obs_cfg.get("local_range", [3.0, 3.0, 1.5])
+            self.dyn_obs_goal[i, 0] = torch.rand(1, device=self.device) * 2 * local_range[0] - local_range[0]
+            self.dyn_obs_goal[i, 1] = torch.rand(1, device=self.device) * 2 * local_range[1] - local_range[1]
+            if is_2d:
+                self.dyn_obs_goal[i, 2] = self.obs_z_2d
+            else:
+                self.dyn_obs_goal[i, 2] = torch.rand(1, device=self.device) * local_range[2] + 0.5
+
+            # Immediately set random velocity for obstacle to resume movement after reset
+            vel_range = self.dyn_obs_cfg.get("vel_range", [0.5, 1.0])
+            vel_norm = torch.rand(1, device=self.device) * (vel_range[1] - vel_range[0]) + vel_range[0]
+
+            direction = (self.dyn_obs_goal[i, :3] - self.dyn_obs_state[i, :3])
+            norm = torch.norm(direction, dim=-1, keepdim=True).clamp(min=1e-6)
+            self.dyn_obs_vel[i] = vel_norm * (direction / norm)
+
+            # Sync to Genesis entity
+            self.dyn_obs_entities[i].set_pos([x, y, z])
 
     def _check_dyn_obs_collision(self) -> torch.Tensor:
         """Check collision between drone and dynamic obstacles.

@@ -36,7 +36,7 @@ runner:
   resume_path: null
   run_name:  
   runner_class_name: runner_class_name 
-  save_interval: 100 
+  save_interval: 10 
 
 runner_class_name: OnPolicyRunner 
 seed: 1 

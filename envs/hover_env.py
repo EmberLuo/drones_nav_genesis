@@ -541,6 +541,10 @@ class HoverEnv(CoreMixin, ObstacleMixin, LidarMixin, RewardMixin):
 
         # ===== 5. 检查动态障碍物碰撞 =====
         dyn_obs_collision = self._check_dyn_obs_collision()
+        
+        # If any drone collides with dynamic obstacles, reset obstacle positions
+        if dyn_obs_collision.any():
+            self._reset_dynamic_obstacles()
 
         # ===== 6. 计算 crash_condition（兼容奖励函数） =====
         self.crash_condition = (
