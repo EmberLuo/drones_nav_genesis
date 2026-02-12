@@ -102,9 +102,9 @@ def main():
     env_cfg, obs_cfg, reward_cfg, command_cfg, train_cfg = pickle.load(open(log_dir / "cfgs.pkl", "rb"))
     reward_cfg["reward_scales"] = {}
 
-    env_cfg["visualize_target"] = True
-    env_cfg["visualize_camera"] = args.record
-    env_cfg["max_visualize_FPS"] = 60
+    env_cfg["scene"]["show_target"] = True
+    env_cfg["scene"]["show_camera"] = args.record
+    env_cfg["scene"]["max_visualize_fps"] = 60
 
     # 创建 HoverEnv（navrl_rl TensorDict-native）
     env = HoverEnv(
@@ -127,7 +127,7 @@ def main():
     ppo_cfg = PPOConfig(
         feature_extractor=FeatureExtractorConfig(
             learning_rate=algo_cfg.get("learning_rate", 0.0003),
-            dyn_obs_num=obs_cfg["dyn_obs_cfg"]["num_obstacles"],
+            dyn_obs_num=env.dyn_obs_num,
         ),
         actor=ActorConfig(
             learning_rate=algo_cfg.get("learning_rate", 0.0003),
@@ -170,7 +170,7 @@ def main():
     runner.load(str(ckpt_path))
 
     # 评估
-    max_sim_step = int(env_cfg["episode_length_s"] * env_cfg["max_visualize_FPS"])
+    max_sim_step = int(env_cfg["episode"]["length_s"] * env_cfg["scene"]["max_visualize_fps"])
 
     with torch.no_grad():
         if args.record:
@@ -217,7 +217,10 @@ def main():
                     env.cam.render()
 
         if args.record:
-            env.cam.stop_recording(save_to_filename=str(log_dir / "video.mp4"), fps=env_cfg["max_visualize_FPS"])
+            env.cam.stop_recording(
+                save_to_filename=str(log_dir / "video.mp4"),
+                fps=env_cfg["scene"]["max_visualize_fps"],
+            )
             print(f"Video saved to {log_dir / 'video.mp4'}")
 
         print(f"Completed {episode_count} episodes")

@@ -21,9 +21,17 @@ def process_config(
     raw_env_cfg, train_cfg = _read_all_config(args, current_dir, raw_env_cfg, train_cfg)
 
     env_cfg = raw_env_cfg.get("env_cfg", {})
-    obs_cfg = raw_env_cfg.get("obs_cfg", {})
-    reward_cfg = raw_env_cfg.get("reward_cfg", {})
-    command_cfg = raw_env_cfg.get("command_cfg", {})
+    if not env_cfg:
+        raise KeyError("Missing required key 'env_cfg' in environment config YAML.")
+
+    required_sections = ("observation", "reward", "command")
+    for section in required_sections:
+        if section not in env_cfg:
+            raise KeyError(f"Missing required key 'env_cfg.{section}' in environment config YAML.")
+
+    obs_cfg = env_cfg["observation"]
+    reward_cfg = env_cfg["reward"]
+    command_cfg = env_cfg["command"]
 
     combined_config = {
         "args_command_line": vars(args),
@@ -140,9 +148,12 @@ def get_cfgs(current_dir=None, config_name="env_config", subfolder="envs"):
     config = _get_config(config_name, current_dir, subfolder)
 
     env_cfg = config.get("env_cfg", {})
-    obs_cfg = config.get("obs_cfg", {})
-    reward_cfg = config.get("reward_cfg", {})
-    command_cfg = config.get("command_cfg", {})
+    if not env_cfg:
+        raise KeyError("Missing required key 'env_cfg' in environment config YAML.")
+
+    obs_cfg = env_cfg["observation"]
+    reward_cfg = env_cfg["reward"]
+    command_cfg = env_cfg["command"]
 
     return env_cfg, obs_cfg, reward_cfg, command_cfg
 

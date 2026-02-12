@@ -14,14 +14,14 @@ from utils.config import process_config
 
 def main():
     envkey = {
-        "s1_waypoint_passing": "s1_env_config",
+        "waypoint_passing": "s1_env_config",
     }
     trainkey = {
-        "s1_waypoint_passing": "s1_train_config",
+        "waypoint_passing": "s1_train_config",
     }
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("-e", "--exp_name", type=str, default="s1_waypoint_passing")
+    parser.add_argument("-e", "--exp_name", type=str, default="waypoint_passing")
     parser.add_argument("-v", "--vis", action="store_true", default=False)
     parser.add_argument("-B", "--num_envs", type=int, default=1024)
     parser.add_argument("--max_iterations", type=int, default=800)
@@ -43,7 +43,7 @@ def main():
     )
 
     if args.vis:
-        env_cfg["visualize_target"] = True
+        env_cfg["scene"]["show_target"] = True
 
     # 创建 HoverEnv（navrl_rl TensorDict-native）
     env = HoverEnv(
@@ -65,7 +65,7 @@ def main():
     ppo_cfg = PPOConfig(
         feature_extractor=FeatureExtractorConfig(
             learning_rate=algo_cfg.get("learning_rate", 0.0003),
-            dyn_obs_num=obs_cfg["dyn_obs_cfg"]["num_obstacles"],
+            dyn_obs_num=env.dyn_obs_num,
         ),
         actor=ActorConfig(
             learning_rate=algo_cfg.get("learning_rate", 0.0003),

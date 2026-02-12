@@ -1,0 +1,122 @@
+import torch
+from tensordict import TensorDict
+from genesis.utils.geom import quat_to_xyz, transform_quat_by_quat
+
+
+class StepPipelineMixin:
+    def _apply_action(self, action_td: TensorDict):
+        raw_actions = action_td["agents", "action"]
+        exec_actions = raw_actions * 2.0 - 1.0
+        self.actions = torch.clip(exec_actions, -self.action_cfg["clip_actions"], self.action_cfg["clip_actions"])
+
+        self.throttle_cmd = torch.sqrt(self.actions[:, 0] * 0.5 + 0.5)
+        self.roll_rate_cmd = self.actions[:, 1] * self.action_cfg["max_roll_rate"]
+        self.pitch_rate_cmd = self.actions[:, 2] * self.action_cfg["max_pitch_rate"]
+        self.yaw_rate_cmd = self.actions[:, 3] * self.action_cfg["max_yaw_rate"]
+
+        ang_vel = self.drone.get_ang()
+        roll_pid, pitch_pid, yaw_pid = self.quad_mixer.pid_attitude_command_for_mix(
+            roll_vel_r=ang_vel[:, 0],
+            pitch_vel_r=ang_vel[:, 1],
+            yaw_vel_r=ang_vel[:, 2],
+            roll_vel_d=self.roll_rate_cmd,
+            pitch_vel_d=self.pitch_rate_cmd,
+            yaw_vel_d=self.yaw_rate_cmd,
+            dt=self.dt,
+        )
+        motor_outputs = self.quad_mixer.mix(
+            throttle=self.throttle_cmd,
+            roll_pid=roll_pid,
+            pitch_pid=pitch_pid,
+            yaw_pid=yaw_pid,
+        )
+        self.drone.set_propellels_rpm(motor_outputs * self.motor_rpm_factor)
+
+    def _physics_step(self):
+        if self.target is not None:
+            self.target.set_pos(self.commands, zero_velocity=True, envs_idx=self._all_env_ids)
+
+        self.scene.step()
+
+        if getattr(self, "enable_dynamic_obstacles", False) and hasattr(self, "dyn_obs_entities"):
+            self.move_dynamic_obstacle()
+
+    def _post_physics_update(self):
+        self.episode_length_buf += 1
+
+        self.last_base_pos[:] = self.base_pos
+        self.base_pos[:] = self.drone.get_pos()
+        self.base_quat[:] = self.drone.get_quat()
+        self.base_lin_vel[:] = self.drone.get_vel()
+        self.base_ang_vel[:] = self.drone.get_ang()
+
+        self.rel_pos = self.commands - self.base_pos
+        self.next_rel_pos = self.next_commands - self.base_pos
+        self.last_rel_pos = self.commands - self.last_base_pos
+
+        self.base_euler = quat_to_xyz(
+            transform_quat_by_quat(torch.ones_like(self.base_quat) * self.inv_base_init_quat, self.base_quat)
+        )
+
+        envs_idx = self._at_target()
+        self._resample_commands(envs_idx)
+
+    def _compute_rewards(self):
+        self.rew_buf[:] = 0.0
+        for name, reward_func in self.reward_functions.items():
+            rew = reward_func() * self.reward_scales[name]
+            self.rew_buf += rew
+            self.episode_sums[name] += rew
+
+        return self.rew_buf
+
+    def _auto_reset_done_envs(self, done_mask: torch.Tensor):
+        reset_idx = done_mask.nonzero(as_tuple=False).flatten()
+        if len(reset_idx) > 0:
+            self.reset_idx(reset_idx)
+
+    def _build_transition(
+        self,
+        rew_buf: torch.Tensor,
+        done_mask: torch.Tensor,
+        terminated_mask: torch.Tensor,
+        truncated_mask: torch.Tensor,
+    ) -> TensorDict:
+        next_obs = self._build_obs_tensordict()
+        next_obs.set(("agents", "reward"), rew_buf.unsqueeze(-1))
+        next_obs.set(("done"), done_mask.unsqueeze(-1))
+        next_obs.set(("terminated"), terminated_mask.unsqueeze(-1))
+        next_obs.set(("truncated"), truncated_mask.unsqueeze(-1))
+
+        transition = TensorDict({"next": next_obs}, batch_size=self.num_envs)
+        self._validate_step_tensordict(transition, self.num_envs)
+        return transition
+
+    def _step_pipeline(self, action_td: TensorDict) -> TensorDict:
+        self._invalidate_lidar_scan_cache()
+
+        self._apply_action(action_td)
+        self._physics_step()
+        self._post_physics_update()
+
+        dyn_obs_collision = self._check_dyn_obs_collision()
+        done, terminated, truncated = self._compute_done(dyn_obs_collision)
+
+        self._compute_rewards()
+        self.last_actions[:] = self.actions
+
+        done_out = done.clone()
+        terminated_out = terminated.clone()
+        truncated_out = truncated.clone()
+        rew_out = self.rew_buf.clone()
+
+        if done_out.any():
+            self._auto_reset_done_envs(done_out)
+            self._invalidate_lidar_scan_cache()
+
+        if not self._has_lidar_scan_cache():
+            self._refresh_lidar_scan(update_mesh=True)
+
+        self._visualize_lidar_from_cache()
+
+        return self._build_transition(rew_out, done_out, terminated_out, truncated_out)
