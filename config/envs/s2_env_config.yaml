@@ -1,0 +1,152 @@
+env_cfg:
+  sim:
+    dt: 0.005  # 从0.01减小到0.005（5ms时间步长）
+    substeps: 4  # 从2增加到4（更多子步数）
+    constraint_solver: newton
+    enable_collision: false
+    enable_joint_limit: false
+
+  episode:
+    length_s: 15.0
+    at_target_threshold: 0.5
+    respawn_mode: outer_ring
+    respawn_margin: 0.5
+    respawn_max_attempts: 64
+    respawn_dynamic_clearance: 0.8
+
+  init_state:
+    base_pos: [0.0, 0.0, 1.0]
+    base_quat: [1.0, 0.0, 0.0, 0.0]
+
+  termination:
+    roll_deg: 180
+    pitch_deg: 180
+    min_height: 0.1
+    max_rel_x: 8.0
+    max_rel_y: 8.0
+    max_rel_z: 4.0
+
+  action:
+    num_actions: 4
+    clip_actions: 1.0
+    max_throttle: 1.0
+    max_roll_rate: 15.0
+    max_pitch_rate: 15.0
+    max_yaw_rate: 5.0
+    simulate_action_latency: true
+    twr_max: 3.5
+    rpm_scale: 14468.429183500699
+    rpm_gain: 4.71
+    pid:
+      roll: {p: 0.1, i: 0.05, d: 0.0001}
+      pitch: {p: 0.1, i: 0.05, d: 0.0001}
+      yaw: {p: 0.1, i: 0.05, d: 0.0001}
+
+  scene:
+    show_target: false
+    show_camera: false
+    max_visualize_fps: 60
+    rendered_envs: 3
+    background_color: [0.9, 0.9, 0.9]
+    plane_color: [0.7, 0.7, 0.7]
+    target_color: [0.3, 0.3, 0.9]
+    drone_color: [1.0, 0.2, 0.2]
+    viewer:
+      camera_pos: [0.0, 7.0, 3.0]
+      camera_lookat: [0.0, 0.0, 2.0]
+      camera_fov: 40
+    camera:
+      res: [1920, 1080]
+      pos: [0.0, 10.0, 3.0]
+      lookat: [0.0, 0.0, 1.5]
+      fov: 30
+
+  obstacles:
+    static:
+      enable: true
+      enable_shared_map: true
+      resample_shared_map_on_reset: true
+      reset_each_iteration: true
+      num_obstacles: 10
+      clear_radius: 1.0
+      clear_margin: 0.2
+      x_range: [-2.7, 2.7]
+      y_range: [-2.7, 2.7]
+      size_min: [0.2, 0.2, 0.4]
+      size_max: [0.8, 0.8, 1.8]
+      spawn_max_attempts: 24
+
+    dynamic:
+      enable: true
+      reset_each_iteration: true
+      num_obstacles: 8
+      obstacles_per_category: 5
+      obs_size_categories: [0.25, 0.50, 0.75, 1.00]
+      obs_height_3d: 1.0
+      obs_height_2d: 5.0
+      obs_z_2d: 2.5
+      spawn_z_range: [0.5, 2.0]
+      clear_extra_margin: 0.5
+      spawn_max_attempts: 50
+      goal_change_threshold: 0.5
+      local_range: [3.0, 3.0, 1.5]
+      vel_update_interval: 2.0
+      vel_range: [0.5, 1.0]
+      collision:
+        obstacle_half_size: 0.3
+        drone_radius: 0.2
+
+  lidar:
+    type: mid360
+    range: 4.0
+    max_range: 30.0
+    hres: 10.0
+    vbeams: 4
+    sensor_translation: [0.0, 0.0, 0.05]
+    ground_half_extent: 3.0
+    visualize: true
+    vis_stride: 2
+    max_points: 200
+    point_radius: 0.015
+
+  observation:
+    num_obs: 22
+    obs_scales:
+      rel_pos_xy: 0.3333333333333333
+      rel_pos_z: 1.0
+      lin_vel_xy: 0.1
+      lin_vel_z: 0.3
+      ang_vel_yaw: 0.3183098861837907
+    normalization:
+      state_xy_norm: 3.0
+      state_z_norm: 2.0
+      state_vel_scale: 0.1
+      dyn_obs_xy_norm: 3.0
+      dyn_obs_z_norm: 2.0
+      dyn_obs_vel_scale: 0.1
+    goal_sampling:
+      max_attempts: 20
+      safety_margin: 0.5
+      dynamic_margin_scale: 0.8
+
+  reward:
+    yaw_lambda: -10.0
+    height_range: [0.2, 4.0]
+    reward_scales:
+      target: 10.0
+      smooth: -0.01
+      safety_static: 1.0
+      safety_dynamic: 1.0
+      vel: 1.0
+      height_penalty: -8.0
+      yaw: 0.01
+      angular: -0.0002
+      crash: -10.0
+      upright: 1.0
+      base: 1.0
+
+  command:
+    num_commands: 3
+    pos_x_range: [-1.5, 1.5]
+    pos_y_range: [-1.5, 1.5]
+    pos_z_range: [0.5, 1.5]

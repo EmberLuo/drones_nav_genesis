@@ -37,31 +37,55 @@ class OnPolicyRunner:
 
         self._tot_timesteps = 0
         self._tot_time = 0
+        self._episode_metric_buffers = {}
+
+        self._tb_writer = None
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+
+            if self.cfg.log_dir:
+                self._tb_writer = SummaryWriter(log_dir=self.cfg.log_dir)
+        except Exception:
+            self._tb_writer = None
 
     def _process_env_step(self, tensordict):
         """Process environment step info for logging."""
-        rewards = tensordict.get(("next", "agents", "reward"), torch.tensor(0.0))
-        dones = tensordict.get(("next", "done"), torch.tensor(False))
-        terminated = tensordict.get(("next", "terminated"), torch.tensor(False))
+        rewards = tensordict.get(("agents", "reward"), torch.tensor(0.0))
+        dones = tensordict.get(("done"), torch.tensor(False))
 
         # Handle scalar rewards
         if not isinstance(rewards, torch.Tensor):
             rewards = torch.tensor([rewards], dtype=torch.float)
         if rewards.dim() == 0:
             rewards = rewards.unsqueeze(-1)
+        rewards = rewards.view(-1)
 
         self._cur_reward_sum += rewards.to(self.cfg.device)
         self._cur_episode_length += 1
 
         # Handle episode completion
-        done_mask = (terminated > 0).nonzero(as_tuple=False)
+        done_mask = (dones > 0).view(-1).nonzero(as_tuple=False).flatten()
         if len(done_mask) > 0:
-            for idx in done_mask:
-                if idx.item() < len(self._cur_reward_sum):
-                    self._rewbuffer.append(self._cur_reward_sum[idx.item()].item())
-                    self._lenbuffer.append(self._cur_episode_length[idx.item()].item())
-                    self._cur_reward_sum[idx.item()] = 0
-                    self._cur_episode_length[idx.item()] = 0
+            for idx in done_mask.tolist():
+                if idx < len(self._cur_reward_sum):
+                    self._rewbuffer.append(self._cur_reward_sum[idx].item())
+                    self._lenbuffer.append(self._cur_episode_length[idx].item())
+                    self._cur_reward_sum[idx] = 0
+                    self._cur_episode_length[idx] = 0
+
+            # Pull per-episode reward components if env exposes them.
+            raw_env_getter = getattr(self.env, "raw_env", None)
+            raw_env = raw_env_getter() if callable(raw_env_getter) else None
+            extras = getattr(raw_env, "extras", {}) if raw_env is not None else {}
+            episode_extras = extras.get("episode", {}) if isinstance(extras, dict) else {}
+            if isinstance(episode_extras, dict):
+                for key, value in episode_extras.items():
+                    if key not in self._episode_metric_buffers:
+                        self._episode_metric_buffers[key] = deque(maxlen=100)
+                    try:
+                        self._episode_metric_buffers[key].append(float(value))
+                    except Exception:
+                        pass
 
     def collect(self):
         self.storage.clear()
@@ -139,6 +163,11 @@ class OnPolicyRunner:
             log_parts.append(f"{'Mean reward:':>{pad}} {mean_reward:.2f}")
             log_parts.append(f"{'Mean episode length:':>{pad}} {mean_ep_len:.2f}")
 
+            for key in sorted(self._episode_metric_buffers.keys()):
+                values = self._episode_metric_buffers[key]
+                if len(values) > 0:
+                    log_parts.append(f"{key + ':':>{pad}} {sum(values) / len(values):.4f}")
+
         log_parts.append(f"{'-' * width}")
         log_parts.append(f"{'Total timesteps:':>{pad}} {self._tot_timesteps}")
 
@@ -154,6 +183,22 @@ class OnPolicyRunner:
         log_parts.append(f"{'#' * width}")
 
         print("\n".join(log_parts))
+
+        if self._tb_writer is not None:
+            step = self._tot_timesteps
+            self._tb_writer.add_scalar("train/actor_loss", float(actor_loss), step)
+            self._tb_writer.add_scalar("train/critic_loss", float(critic_loss), step)
+            self._tb_writer.add_scalar("train/entropy", float(entropy), step)
+            self._tb_writer.add_scalar("perf/fps", float(fps), step)
+            self._tb_writer.add_scalar("perf/collection_time_s", float(collection_time), step)
+            self._tb_writer.add_scalar("perf/learn_time_s", float(learn_time), step)
+            if len(self._rewbuffer) > 0:
+                self._tb_writer.add_scalar("train/mean_reward", float(mean_reward), step)
+                self._tb_writer.add_scalar("train/mean_episode_length", float(mean_ep_len), step)
+                for key, values in self._episode_metric_buffers.items():
+                    if len(values) > 0:
+                        self._tb_writer.add_scalar(f"train/{key}", float(sum(values) / len(values)), step)
+            self._tb_writer.flush()
 
     def save(self, path: str):
         dirpath = os.path.dirname(path)
@@ -171,3 +216,7 @@ class OnPolicyRunner:
         ckpt = torch.load(path, map_location=self.cfg.device)
         self.policy.load_state_dict(ckpt["policy_state_dict"])
         self._iter = ckpt.get("iteration", 0)
+
+    def close(self):
+        if self._tb_writer is not None:
+            self._tb_writer.close()

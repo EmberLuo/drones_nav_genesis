@@ -14,10 +14,10 @@ from utils.config import process_config
 
 def main():
     envkey = {
-        "waypoint_passing": "s1_env_config",
+        "waypoint_passing": "s2_env_config",
     }
     trainkey = {
-        "waypoint_passing": "s1_train_config",
+        "waypoint_passing": "s2_train_config",
     }
 
     parser = argparse.ArgumentParser()
@@ -89,6 +89,7 @@ def main():
         gamma=algo_cfg.get("gamma", 0.99),
         lam=algo_cfg.get("lam", 0.95),
         device="cuda:0",
+        log_dir=log_dir,
     )
 
     # 创建 PPO 和 Runner
@@ -109,12 +110,14 @@ def main():
     # 训练循环
     for iter in range(1, runner_cfg.max_iterations + 1):
         runner.learn()
+        env.on_iteration_end()
 
         if iter % runner_cfg.save_interval == 0:
             runner.save(f"{log_dir}/model_{iter}.pt")
 
     # 最终保存
     runner.save(f"{log_dir}/model_{runner_cfg.max_iterations}.pt")
+    runner.close()
     print(f"model saved to {log_dir}/model_{runner_cfg.max_iterations}.pt")
 
 

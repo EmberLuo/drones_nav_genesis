@@ -9,6 +9,10 @@ env_cfg:
   episode:
     length_s: 15.0
     at_target_threshold: 0.5
+    respawn_mode: outer_ring
+    respawn_margin: 0.5
+    respawn_max_attempts: 64
+    respawn_dynamic_clearance: 0.8
 
   init_state:
     base_pos: [0.0, 0.0, 1.0]
@@ -18,9 +22,9 @@ env_cfg:
     roll_deg: 180
     pitch_deg: 180
     min_height: 0.1
-    max_rel_x: 3.0
-    max_rel_y: 3.0
-    max_rel_z: 2.0
+    max_rel_x: 8.0
+    max_rel_y: 8.0
+    max_rel_z: 4.0
 
   action:
     num_actions: 4
@@ -42,7 +46,7 @@ env_cfg:
     show_target: false
     show_camera: false
     max_visualize_fps: 60
-    rendered_envs: 1
+    rendered_envs: 3
     background_color: [0.9, 0.9, 0.9]
     plane_color: [0.7, 0.7, 0.7]
     target_color: [0.3, 0.3, 0.9]
@@ -62,6 +66,7 @@ env_cfg:
       enable: true
       enable_shared_map: true
       resample_shared_map_on_reset: true
+      reset_each_iteration: true
       num_obstacles: 10
       clear_radius: 1.0
       clear_margin: 0.2
@@ -73,6 +78,7 @@ env_cfg:
 
     dynamic:
       enable: true
+      reset_each_iteration: true
       num_obstacles: 8
       obstacles_per_category: 5
       obs_size_categories: [0.25, 0.50, 0.75, 1.00]

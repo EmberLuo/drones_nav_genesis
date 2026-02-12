@@ -3,7 +3,7 @@ import numpy as np
 import torch
 import genesis as gs
 
-from envs.scenario.command_logic import gs_rand_float
+from envs.scenario.goal_respawn import gs_rand_float
 
 
 class ObstacleMixin:

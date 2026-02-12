@@ -7,7 +7,7 @@ from tensordict import TensorDict
 
 import utils.mixer as mixer
 from envs.scenario import (
-    CommandMixin,
+    GoalRespawnMixin,
     ObstacleMixin,
     LidarMixin,
     RewardMixin,
@@ -20,7 +20,7 @@ from envs.scenario import (
 
 
 class HoverEnv(
-    CommandMixin,
+    GoalRespawnMixin,
     ObstacleMixin,
     LidarMixin,
     RewardMixin,
@@ -117,7 +117,8 @@ class HoverEnv(
 
         viewer_cfg = self.scene_cfg.get("viewer", {})
         cam_cfg = self.scene_cfg.get("camera", {})
-        rendered_envs = int(self.scene_cfg.get("rendered_envs", 1))
+        requested_rendered_envs = int(self.scene_cfg.get("rendered_envs", 1))
+        rendered_envs = max(1, min(self.num_envs, requested_rendered_envs))
 
         self.scene = gs.Scene(
             sim_options=gs.options.SimOptions(dt=self.dt, substeps=int(self.sim_cfg.get("substeps", 2))),
@@ -182,6 +183,7 @@ class HoverEnv(
 
         self.scene.build(n_envs=self.num_envs)
         self._all_env_ids = list(range(self.num_envs))
+        self._all_env_ids_tensor = torch.arange(self.num_envs, device=self.device, dtype=gs.tc_int)
         self._randomize_obstacles(torch.arange(self.num_envs, device=self.device, dtype=gs.tc_int))
 
         pid_cfg = self.action_cfg["pid"]
@@ -276,8 +278,9 @@ class HoverEnv(
         if len(envs_idx) == 0:
             return
 
-        self.base_pos[envs_idx] = self.base_init_pos
-        self.last_base_pos[envs_idx] = self.base_init_pos
+        respawn_pos = self._sample_respawn_outside_obstacle_region(envs_idx)
+        self.base_pos[envs_idx] = respawn_pos
+        self.last_base_pos[envs_idx] = respawn_pos
         self.base_quat[envs_idx] = self.base_init_quat.reshape(1, -1)
 
         self.drone.set_pos(self.base_pos[envs_idx], zero_velocity=True, envs_idx=envs_idx)
@@ -299,18 +302,25 @@ class HoverEnv(
             )
             self.episode_sums[key][envs_idx] = 0.0
 
-        self._randomize_obstacles(envs_idx)
-
-        if getattr(self, "enable_dynamic_obstacles", False):
-            self._reset_dynamic_obstacles()
-
-        self._rebuild_lidar_mesh_if_needed(envs_idx)
         self._resample_commands(envs_idx)
 
         self.rel_pos = self.commands - self.base_pos
         self.next_rel_pos = self.next_commands - self.base_pos
         self.last_rel_pos = self.commands - self.last_base_pos
 
+        self._invalidate_lidar_scan_cache()
+
+    def on_iteration_end(self):
+        if bool(self.static_obs_cfg.get("reset_each_iteration", True)):
+            self._shared_obstacle_positions = None
+            self._randomize_obstacles(self._all_env_ids_tensor)
+
+        if bool(self.dynamic_obs_cfg.get("reset_each_iteration", True)) and getattr(
+            self, "enable_dynamic_obstacles", False
+        ):
+            self._reset_dynamic_obstacles()
+
+        self._rebuild_lidar_mesh_if_needed(self._all_env_ids_tensor)
         self._invalidate_lidar_scan_cache()
 
     def reset(self) -> TensorDict:

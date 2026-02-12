@@ -89,7 +89,7 @@ def build_action_td(action: torch.Tensor, num_envs: int, device: str = "cuda:0")
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("-e", "--exp_name", type=str, default="s1_waypoint_passing")
+    parser.add_argument("-e", "--exp_name", type=str, default="waypoint_passing")
     parser.add_argument("--ckpt", type=int, default=-1, help="Checkpoint iteration number, -1 for latest")
     parser.add_argument("--record", action="store_true", default=False)
     parser.add_argument("--num_episodes", type=int, default=0, help="Number of episodes to run, 0 for infinite loop")
@@ -102,9 +102,11 @@ def main():
     env_cfg, obs_cfg, reward_cfg, command_cfg, train_cfg = pickle.load(open(log_dir / "cfgs.pkl", "rb"))
     reward_cfg["reward_scales"] = {}
 
+    env_cfg.setdefault("scene", {})
     env_cfg["scene"]["show_target"] = True
     env_cfg["scene"]["show_camera"] = args.record
     env_cfg["scene"]["max_visualize_fps"] = 60
+    env_cfg["scene"]["rendered_envs"] = 1
 
     # 创建 HoverEnv（navrl_rl TensorDict-native）
     env = HoverEnv(

@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Optional
 
 
 @dataclass
@@ -42,4 +43,4 @@ class RunnerConfig:
     gamma: float = 0.99
     lam: float = 0.95
     device: str = "cpu"
-
+    log_dir: Optional[str] = None
