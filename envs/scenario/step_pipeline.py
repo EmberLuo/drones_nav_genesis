@@ -4,10 +4,20 @@ from genesis.utils.geom import quat_to_xyz, transform_quat_by_quat
 
 
 class StepPipelineMixin:
+    def _mark_nonfinite_control(self, nonfinite_mask: torch.Tensor):
+        self._nonfinite_control_mask = nonfinite_mask.clone()
+        num_nonfinite = int(nonfinite_mask.sum().item())
+        if num_nonfinite > 0:
+            self.nonfinite_control_count[nonfinite_mask] += 1.0
+            self.nonfinite_control_total += num_nonfinite
+
     def _apply_action(self, action_td: TensorDict):
         raw_actions = action_td["agents", "action"]
+        raw_actions = torch.nan_to_num(raw_actions, nan=0.5, posinf=1.0, neginf=0.0)
+        raw_actions = torch.clamp(raw_actions, 0.0, 1.0)
         exec_actions = raw_actions * 2.0 - 1.0
         self.actions = torch.clip(exec_actions, -self.action_cfg["clip_actions"], self.action_cfg["clip_actions"])
+        nonfinite_mask = ~torch.isfinite(self.actions).all(dim=1)
 
         self.throttle_cmd = torch.sqrt(self.actions[:, 0] * 0.5 + 0.5)
         self.roll_rate_cmd = self.actions[:, 1] * self.action_cfg["max_roll_rate"]
@@ -24,13 +34,37 @@ class StepPipelineMixin:
             yaw_vel_d=self.yaw_rate_cmd,
             dt=self.dt,
         )
+        pid_components = torch.stack([roll_pid, pitch_pid, yaw_pid], dim=1)
+        nonfinite_mask |= ~torch.isfinite(pid_components).all(dim=1)
+
+        if nonfinite_mask.any():
+            self.actions[nonfinite_mask] = 0.0
+            self.throttle_cmd[nonfinite_mask] = 0.0
+            self.roll_rate_cmd[nonfinite_mask] = 0.0
+            self.pitch_rate_cmd[nonfinite_mask] = 0.0
+            self.yaw_rate_cmd[nonfinite_mask] = 0.0
+            roll_pid[nonfinite_mask] = 0.0
+            pitch_pid[nonfinite_mask] = 0.0
+            yaw_pid[nonfinite_mask] = 0.0
+            self.quad_mixer.reset(nonfinite_mask.nonzero(as_tuple=False).flatten())
+
         motor_outputs = self.quad_mixer.mix(
             throttle=self.throttle_cmd,
             roll_pid=roll_pid,
             pitch_pid=pitch_pid,
             yaw_pid=yaw_pid,
         )
-        self.drone.set_propellels_rpm(motor_outputs * self.motor_rpm_factor)
+        nonfinite_mask |= ~torch.isfinite(motor_outputs).all(dim=1)
+
+        motor_outputs = torch.nan_to_num(motor_outputs, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+        rpm = motor_outputs * self.motor_rpm_factor
+        nonfinite_mask |= ~torch.isfinite(rpm).all(dim=1)
+        rpm = torch.nan_to_num(rpm, nan=0.0, posinf=0.0, neginf=0.0)
+        if nonfinite_mask.any():
+            rpm[nonfinite_mask] = 0.0
+
+        self._mark_nonfinite_control(nonfinite_mask)
+        self.drone.set_propellels_rpm(rpm)
 
     def _physics_step(self):
         if self.target is not None:
@@ -101,6 +135,12 @@ class StepPipelineMixin:
 
         dyn_obs_collision = self._check_dyn_obs_collision()
         done, terminated, truncated = self._compute_done(dyn_obs_collision)
+        nonfinite_control = getattr(self, "_nonfinite_control_mask", None)
+        if nonfinite_control is not None and nonfinite_control.any():
+            terminated = terminated | nonfinite_control
+            done = done | nonfinite_control
+            if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):
+                self.termination_reasons["nonfinite_control"] = nonfinite_control
 
         self._compute_rewards()
         self.last_actions[:] = self.actions

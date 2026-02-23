@@ -197,6 +197,8 @@ class HoverEnv(
             yaw_p=pid_cfg["yaw"]["p"],
             yaw_i=pid_cfg["yaw"]["i"],
             yaw_d=pid_cfg["yaw"]["d"],
+            num_envs=self.num_envs,
+            device=self.device,
         )
         self.motor_rpm_factor = (
             math.sqrt(float(self.action_cfg["twr_max"]))
@@ -232,6 +234,9 @@ class HoverEnv(
         self.base_euler = torch.zeros((self.num_envs, 3), device=self.device, dtype=gs.tc_float)
 
         self.extras = {}
+        self.nonfinite_control_count = torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_float)
+        self.nonfinite_control_total = 0
+        self._nonfinite_control_mask = torch.zeros((self.num_envs,), device=self.device, dtype=torch.bool)
 
         self.enable_lidar_vis = show_viewer and bool(self.lidar_cfg.get("visualize", True))
         self.lidar_vis_stride = max(1, int(self.lidar_cfg.get("vis_stride", 2)))
@@ -294,6 +299,7 @@ class HoverEnv(
         self.last_actions[envs_idx] = 0.0
         self.episode_length_buf[envs_idx] = 0
         self.reset_buf[envs_idx] = True
+        self.quad_mixer.reset(envs_idx)
 
         self.extras["episode"] = {}
         for key in self.episode_sums:
@@ -301,6 +307,8 @@ class HoverEnv(
                 torch.mean(self.episode_sums[key][envs_idx]).item() / float(self.episode_cfg["length_s"])
             )
             self.episode_sums[key][envs_idx] = 0.0
+        self.extras["episode"]["nonfinite_control"] = torch.mean(self.nonfinite_control_count[envs_idx]).item()
+        self.nonfinite_control_count[envs_idx] = 0.0
 
         self._resample_commands(envs_idx)
 

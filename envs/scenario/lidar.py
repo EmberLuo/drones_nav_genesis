@@ -166,8 +166,9 @@ class LidarMixin:
             wp.init()
             env_data = self._create_lidar_env_data()
 
-            sensor_cfg = LidarConfig(
-                sensor_type=LidarType(self.lidar_cfg["type"]),
+            sensor_type = LidarType(self.lidar_cfg["type"])
+            cfg_kwargs = dict(
+                sensor_type=sensor_type,
                 dt=self.dt,
                 update_frequency=1.0 / self.dt,
                 max_range=self.lidar_max_range,
@@ -175,6 +176,18 @@ class LidarMixin:
                 pointcloud_in_world_frame=True,
                 enable_sensor_noise=False,
             )
+            # When using simple_grid, explicitly pass beam counts/FOV so ray
+            # generation matches the env observation shape expectation.
+            if sensor_type == LidarType.SIMPLE_GRID:
+                cfg_kwargs.update(
+                    horizontal_line_num=int(self.lidar_cfg.get("horizontal_line_num", self.lidar_hbeams)),
+                    vertical_line_num=int(self.lidar_cfg.get("vertical_line_num", self.lidar_vbeams)),
+                    horizontal_fov_deg_min=float(self.lidar_cfg.get("horizontal_fov_deg_min", -180.0)),
+                    horizontal_fov_deg_max=float(self.lidar_cfg.get("horizontal_fov_deg_max", 180.0)),
+                    vertical_fov_deg_min=float(self.lidar_cfg.get("vertical_fov_deg_min", -2.0)),
+                    vertical_fov_deg_max=float(self.lidar_cfg.get("vertical_fov_deg_max", 57.0)),
+                )
+            sensor_cfg = LidarConfig(**cfg_kwargs)
             self.lidar_sensor = LidarSensor(
                 env=env_data,
                 env_cfg={"sensor_noise": False},
@@ -252,8 +265,10 @@ class LidarMixin:
             dist_tensor = dist_tensor[:, 0, :, :]
         elif dist_tensor.dim() == 3 and dist_tensor.shape[1] == 1:
             dist_tensor = dist_tensor[:, 0, :]
-
-        dist_tensor = dist_tensor.reshape(self.num_envs, -1)
+        elif dist_tensor.dim() == 1:
+            dist_tensor = dist_tensor.reshape(self.num_envs, -1)
+        elif dist_tensor.dim() > 3:
+            dist_tensor = dist_tensor.reshape(self.num_envs, -1)
 
         self._lidar_points_cache = point_cloud
         self._lidar_distances_cache = dist_tensor
@@ -272,6 +287,20 @@ class LidarMixin:
 
         total_rays = self.lidar_hbeams * self.lidar_vbeams
         dist = self._lidar_distances_cache
+        dist = torch.nan_to_num(dist, nan=self.lidar_range, posinf=self.lidar_range, neginf=0.0)
+        dist = dist.clamp(0.0, self.lidar_range)
+
+        # Preferred path: preserve real 2D scan grid when available.
+        if dist.dim() == 3:
+            if dist.shape[1] == self.lidar_vbeams and dist.shape[2] == self.lidar_hbeams:
+                lidar_obs = (dist.permute(0, 2, 1) / self.lidar_range).contiguous().clamp(0.0, 1.0)
+                return lidar_obs.unsqueeze(1)
+            if dist.shape[1] == self.lidar_hbeams and dist.shape[2] == self.lidar_vbeams:
+                lidar_obs = (dist / self.lidar_range).contiguous().clamp(0.0, 1.0)
+                return lidar_obs.unsqueeze(1)
+            dist = dist.reshape(self.num_envs, -1)
+        elif dist.dim() != 2:
+            dist = dist.reshape(self.num_envs, -1)
 
         if dist.shape[1] < total_rays:
             pad = torch.full(
@@ -284,7 +313,7 @@ class LidarMixin:
         else:
             dist = dist[:, :total_rays]
 
-        lidar_obs = (dist / self.lidar_range).reshape(self.num_envs, self.lidar_hbeams, self.lidar_vbeams)
+        lidar_obs = (dist / self.lidar_range).reshape(self.num_envs, self.lidar_hbeams, self.lidar_vbeams).clamp(0.0, 1.0)
         return lidar_obs.unsqueeze(1)
 
     def _visualize_lidar_from_cache(self):
@@ -306,7 +335,7 @@ class LidarMixin:
             points = points_tensor.reshape(-1, 3)
 
         dists = self._lidar_distances_cache[0].reshape(-1)
-        valid_mask = (dists > 0.05) & (dists < self.lidar_max_range)
+        valid_mask = (dists > 3.0) & (dists < self.lidar_max_range)
         if valid_mask.sum() == 0:
             return
 

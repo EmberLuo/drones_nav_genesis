@@ -60,7 +60,7 @@ class PPO(TensorDictModuleBase):
                 "_feature",
                 del_keys=False,
             ),
-            TensorDictModule(make_mlp([256, 256]), ["_feature"], ["_feature"]),
+            TensorDictModule(make_mlp(self.cfg.mlp_hidden_dims), ["_feature"], ["_feature"]),
         ).to(self.device)
 
         action_shape = None
@@ -117,7 +117,15 @@ class PPO(TensorDictModuleBase):
         self.actor(tensordict)
         self.critic(tensordict)
 
-        tensordict["agents", "action"] = tensordict["agents", "action_normalized"]
+        action = tensordict["agents", "action_normalized"]
+        action = torch.nan_to_num(action, nan=0.5, posinf=1.0, neginf=0.0)
+        action = action.clamp(self.cfg.action_eps, 1.0 - self.cfg.action_eps)
+        tensordict["agents", "action_normalized"] = action
+
+        # Keep log_prob consistent with the clamped action used by the env.
+        action_dist = self.actor.get_dist(tensordict)
+        tensordict["sample_log_prob"] = action_dist.log_prob(action)
+        tensordict["agents", "action"] = action
         return tensordict
 
     def train(self, tensordict):
@@ -133,9 +141,13 @@ class PPO(TensorDictModuleBase):
         next_values = self.value_norm.denormalize(next_values)
 
         adv, ret = self.gae(rewards, dones, values, next_values)
-        adv = (adv - adv.mean()) / adv.std().clip(1e-7)
+        adv = torch.nan_to_num(adv, nan=0.0, posinf=0.0, neginf=0.0)
+        ret = torch.nan_to_num(ret, nan=0.0, posinf=0.0, neginf=0.0)
+        adv_std = adv.std(unbiased=False).clamp(min=1e-6)
+        adv = (adv - adv.mean()) / adv_std
         self.value_norm.update(ret)
         ret = self.value_norm.normalize(ret)
+        ret = torch.nan_to_num(ret, nan=0.0, posinf=0.0, neginf=0.0)
         tensordict.set("adv", adv)
         tensordict.set("ret", ret)
 
@@ -151,46 +163,96 @@ class PPO(TensorDictModuleBase):
     def _update(self, tensordict):
         self.feature_extractor(tensordict)
         action_dist = self.actor.get_dist(tensordict)
-        log_probs = action_dist.log_prob(tensordict[("agents", "action_normalized")])
+        actions = tensordict[("agents", "action_normalized")]
+        actions = torch.nan_to_num(actions, nan=0.5, posinf=1.0, neginf=0.0)
+        actions = actions.clamp(self.cfg.action_eps, 1.0 - self.cfg.action_eps)
+        log_probs = action_dist.log_prob(actions)
+        log_probs = torch.nan_to_num(log_probs, nan=0.0, posinf=0.0, neginf=0.0)
 
         action_entropy = action_dist.entropy()
+        action_entropy = torch.nan_to_num(action_entropy, nan=0.0, posinf=0.0, neginf=0.0)
         entropy_loss = -self.cfg.entropy_loss_coefficient * torch.mean(action_entropy)
 
-        advantage = tensordict["adv"]
-        ratio = torch.exp(log_probs - tensordict["sample_log_prob"]).unsqueeze(-1)
+        advantage = torch.nan_to_num(tensordict["adv"], nan=0.0, posinf=0.0, neginf=0.0)
+        old_log_probs = torch.nan_to_num(tensordict["sample_log_prob"], nan=0.0, posinf=0.0, neginf=0.0)
+        log_ratio = (log_probs - old_log_probs).clamp(-self.cfg.log_ratio_clip, self.cfg.log_ratio_clip)
+        log_ratio = torch.nan_to_num(log_ratio, nan=0.0, posinf=self.cfg.log_ratio_clip, neginf=-self.cfg.log_ratio_clip)
+        ratio = torch.exp(log_ratio).unsqueeze(-1)
         surr1 = advantage * ratio
         surr2 = advantage * ratio.clamp(1.0 - self.cfg.actor.clip_ratio, 1.0 + self.cfg.actor.clip_ratio)
-        actor_loss = -torch.mean(torch.min(surr1, surr2)) * self.action_dim
+        actor_loss = -torch.mean(torch.min(surr1, surr2))
 
-        b_value = tensordict["state_value"]
-        ret = tensordict["ret"]
+        b_value = torch.nan_to_num(tensordict["state_value"], nan=0.0, posinf=0.0, neginf=0.0)
+        ret = torch.nan_to_num(tensordict["ret"], nan=0.0, posinf=0.0, neginf=0.0)
         value = self.critic(tensordict)["state_value"]
+        value = torch.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
         value_clipped = b_value + (value - b_value).clamp(-self.cfg.critic.clip_ratio, self.cfg.critic.clip_ratio)
         critic_loss_clipped = self.critic_loss_fn(ret, value_clipped)
         critic_loss_original = self.critic_loss_fn(ret, value)
         critic_loss = torch.max(critic_loss_clipped, critic_loss_original)
 
         loss = entropy_loss + actor_loss + critic_loss
+        if not torch.isfinite(loss):
+            return TensorDict(
+                {
+                    "actor_loss": torch.zeros((), device=self.device),
+                    "critic_loss": torch.zeros((), device=self.device),
+                    "entropy": torch.zeros((), device=self.device),
+                    "feature_grad_norm": torch.zeros((), device=self.device),
+                    "actor_grad_norm": torch.zeros((), device=self.device),
+                    "critic_grad_norm": torch.zeros((), device=self.device),
+                    "explained_var": torch.zeros((), device=self.device),
+                    "skipped_update": torch.ones((), device=self.device),
+                },
+                [],
+            )
+
         self.feature_extractor_optim.zero_grad()
         self.actor_optim.zero_grad()
         self.critic_optim.zero_grad()
         loss.backward()
 
-        actor_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.actor.parameters(), max_norm=5.0)
-        critic_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.critic.parameters(), max_norm=5.0)
+        feature_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.feature_extractor.parameters(), max_norm=self.cfg.max_grad_norm)
+        actor_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.actor.parameters(), max_norm=self.cfg.max_grad_norm)
+        critic_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.critic.parameters(), max_norm=self.cfg.max_grad_norm)
+
+        grads_finite = all(
+            torch.isfinite(g).all()
+            for g in [feature_grad_norm, actor_grad_norm, critic_grad_norm]
+        )
+        if self.cfg.skip_nonfinite_update and (not grads_finite):
+            self.feature_extractor_optim.zero_grad()
+            self.actor_optim.zero_grad()
+            self.critic_optim.zero_grad()
+            return TensorDict(
+                {
+                    "actor_loss": torch.zeros((), device=self.device),
+                    "critic_loss": torch.zeros((), device=self.device),
+                    "entropy": torch.zeros((), device=self.device),
+                    "feature_grad_norm": torch.zeros((), device=self.device),
+                    "actor_grad_norm": torch.zeros((), device=self.device),
+                    "critic_grad_norm": torch.zeros((), device=self.device),
+                    "explained_var": torch.zeros((), device=self.device),
+                    "skipped_update": torch.ones((), device=self.device),
+                },
+                [],
+            )
+
         self.feature_extractor_optim.step()
         self.actor_optim.step()
         self.critic_optim.step()
-        explained_var = 1 - F.mse_loss(value, ret) / ret.var()
+        explained_var = 1 - F.mse_loss(value, ret) / ret.var().clamp(min=1e-6)
 
         return TensorDict(
             {
                 "actor_loss": actor_loss,
                 "critic_loss": critic_loss,
                 "entropy": entropy_loss,
-                "actor_grad_norm": actor_grad_norm,
-                "critic_grad_norm": critic_grad_norm,
-                "explained_var": explained_var,
+                "feature_grad_norm": torch.nan_to_num(feature_grad_norm, nan=0.0, posinf=0.0, neginf=0.0),
+                "actor_grad_norm": torch.nan_to_num(actor_grad_norm, nan=0.0, posinf=0.0, neginf=0.0),
+                "critic_grad_norm": torch.nan_to_num(critic_grad_norm, nan=0.0, posinf=0.0, neginf=0.0),
+                "explained_var": torch.nan_to_num(explained_var, nan=0.0, posinf=0.0, neginf=0.0),
+                "skipped_update": torch.zeros((), device=self.device),
             },
             [],
         )

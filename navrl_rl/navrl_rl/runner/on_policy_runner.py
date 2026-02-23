@@ -38,6 +38,8 @@ class OnPolicyRunner:
         self._tot_timesteps = 0
         self._tot_time = 0
         self._episode_metric_buffers = {}
+        self._last_collect_stats = {}
+        self.strict_finite_monitor = True
 
         self._tb_writer = None
         try:
@@ -47,6 +49,57 @@ class OnPolicyRunner:
                 self._tb_writer = SummaryWriter(log_dir=self.cfg.log_dir)
         except Exception:
             self._tb_writer = None
+
+    @staticmethod
+    def _tensor_stats(tensor):
+        if tensor is None:
+            return {}
+        if not isinstance(tensor, torch.Tensor):
+            try:
+                tensor = torch.as_tensor(tensor)
+            except Exception:
+                return {}
+        if tensor.numel() == 0:
+            return {"numel": 0}
+        tensor = tensor.detach().float()
+        return {
+            "min": float(torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0).min().item()),
+            "max": float(torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0).max().item()),
+            "mean": float(torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0).mean().item()),
+            "finite_ratio": float(torch.isfinite(tensor).float().mean().item()),
+        }
+
+    def _update_collect_stats(self, action_td, next_td):
+        action = action_td.get(("agents", "action"), None)
+        reward = next_td.get(("agents", "reward"), None)
+        done = next_td.get(("done"), None)
+
+        stats = {
+            "action": self._tensor_stats(action),
+            "reward": self._tensor_stats(reward),
+            "done": self._tensor_stats(done),
+        }
+        self._last_collect_stats = stats
+
+    def _assert_finite_train_info(self, info):
+        if not self.strict_finite_monitor:
+            return
+        critical_keys = ("actor_loss", "critic_loss", "entropy")
+        nonfinite = []
+        for key in critical_keys:
+            value = info.get(key, None)
+            if value is None:
+                continue
+            value_tensor = torch.as_tensor(value, dtype=torch.float32)
+            if not torch.isfinite(value_tensor).all():
+                nonfinite.append((key, float(value_tensor.flatten()[0].item())))
+        if nonfinite:
+            print("[OnPolicyRunner] Non-finite training metrics detected:", nonfinite)
+            print("[OnPolicyRunner] Last rollout stats:", self._last_collect_stats)
+            raise RuntimeError(
+                "Training produced non-finite metrics. "
+                "Aborting before next collect() to prevent physics-side NaN escalation."
+            )
 
     def _process_env_step(self, tensordict):
         """Process environment step info for logging."""
@@ -98,6 +151,7 @@ class OnPolicyRunner:
             transition = td.detach().clone()
             next_td = env_out["next"].detach().clone()
             transition.set("next", next_td)
+            self._update_collect_stats(td, next_td)
 
             # Process step for logging
             self._process_env_step(next_td)
@@ -124,6 +178,7 @@ class OnPolicyRunner:
         start = time.time()
         info = self.policy.train(batch)
         learn_time = time.time() - start
+        self._assert_finite_train_info(info)
 
         self._iter += 1
         self._tot_timesteps += self.cfg.num_steps_per_env * self._num_envs
@@ -151,10 +206,18 @@ class OnPolicyRunner:
         actor_loss = info.get("actor_loss", 0.0)
         critic_loss = info.get("critic_loss", 0.0)
         entropy = info.get("entropy", 0.0)
+        feature_grad_norm = info.get("feature_grad_norm", 0.0)
+        actor_grad_norm = info.get("actor_grad_norm", 0.0)
+        critic_grad_norm = info.get("critic_grad_norm", 0.0)
+        skipped_update = info.get("skipped_update", 0.0)
 
         log_parts.append(f"{'Policy loss:':>{pad}} {actor_loss:.4f}")
         log_parts.append(f"{'Value function loss:':>{pad}} {critic_loss:.4f}")
         log_parts.append(f"{'Entropy:':>{pad}} {entropy:.4f}")
+        log_parts.append(f"{'Feature grad norm:':>{pad}} {feature_grad_norm:.4f}")
+        log_parts.append(f"{'Actor grad norm:':>{pad}} {actor_grad_norm:.4f}")
+        log_parts.append(f"{'Critic grad norm:':>{pad}} {critic_grad_norm:.4f}")
+        log_parts.append(f"{'Skipped updates:':>{pad}} {skipped_update:.4f}")
 
         # Episode stats
         if len(self._rewbuffer) > 0:
@@ -189,6 +252,10 @@ class OnPolicyRunner:
             self._tb_writer.add_scalar("train/actor_loss", float(actor_loss), step)
             self._tb_writer.add_scalar("train/critic_loss", float(critic_loss), step)
             self._tb_writer.add_scalar("train/entropy", float(entropy), step)
+            self._tb_writer.add_scalar("train/feature_grad_norm", float(feature_grad_norm), step)
+            self._tb_writer.add_scalar("train/actor_grad_norm", float(actor_grad_norm), step)
+            self._tb_writer.add_scalar("train/critic_grad_norm", float(critic_grad_norm), step)
+            self._tb_writer.add_scalar("train/skipped_update", float(skipped_update), step)
             self._tb_writer.add_scalar("perf/fps", float(fps), step)
             self._tb_writer.add_scalar("perf/collection_time_s", float(collection_time), step)
             self._tb_writer.add_scalar("perf/learn_time_s", float(learn_time), step)
@@ -204,17 +271,31 @@ class OnPolicyRunner:
         dirpath = os.path.dirname(path)
         if dirpath:
             os.makedirs(dirpath, exist_ok=True)
+        ckpt = {
+            "policy_state_dict": self.policy.state_dict(),
+            "iteration": self._iter,
+        }
+        # Backward-compatible optimizer checkpointing.
+        if hasattr(self.policy, "feature_extractor_optim"):
+            ckpt["feature_extractor_optim_state_dict"] = self.policy.feature_extractor_optim.state_dict()
+        if hasattr(self.policy, "actor_optim"):
+            ckpt["actor_optim_state_dict"] = self.policy.actor_optim.state_dict()
+        if hasattr(self.policy, "critic_optim"):
+            ckpt["critic_optim_state_dict"] = self.policy.critic_optim.state_dict()
         torch.save(
-            {
-                "policy_state_dict": self.policy.state_dict(),
-                "iteration": self._iter,
-            },
+            ckpt,
             path,
         )
 
     def load(self, path: str):
         ckpt = torch.load(path, map_location=self.cfg.device)
         self.policy.load_state_dict(ckpt["policy_state_dict"])
+        if "feature_extractor_optim_state_dict" in ckpt and hasattr(self.policy, "feature_extractor_optim"):
+            self.policy.feature_extractor_optim.load_state_dict(ckpt["feature_extractor_optim_state_dict"])
+        if "actor_optim_state_dict" in ckpt and hasattr(self.policy, "actor_optim"):
+            self.policy.actor_optim.load_state_dict(ckpt["actor_optim_state_dict"])
+        if "critic_optim_state_dict" in ckpt and hasattr(self.policy, "critic_optim"):
+            self.policy.critic_optim.load_state_dict(ckpt["critic_optim_state_dict"])
         self._iter = ckpt.get("iteration", 0)
 
     def close(self):

@@ -1,42 +1,21 @@
-# 更稳定的训练配置，适合精细仿真
-
-algorithm: 
+algorithm:
   clip_param: 0.1
-  desired_kl: 0.01 
   entropy_coef: 0.002
-  gamma: 0.99 
-  lam: 0.95 
-  learning_rate: 0.0005
-  max_grad_norm: 10.0 
+  gamma: 0.99
+  lam: 0.95
+  learning_rate: 0.0001
+  max_grad_norm: 1.0
+  log_ratio_clip: 10.0
+  action_eps: 0.0001
+  skip_nonfinite_update: true
   num_learning_epochs: 4
   num_mini_batches: 16
-  schedule: adaptive 
-  use_clipped_value_loss: True 
-  value_loss_coef: 1.0 
-        
-init_member_classes: {}
 
-policy: 
-  activation: tanh 
+policy:
   actor_hidden_dims: [256, 128, 128]
   critic_hidden_dims: [256, 128, 128]
-  init_noise_std: 1.0 
 
-runner: 
-  algorithm_class_name: PPO 
-  checkpoint: -1 
-  experiment_name: quad_hovering_stable
-  load_run: -1 
-  log_interval: 1 
-  max_iterations: 500 
-  num_steps_per_env: 100 
-  policy_class_name: ActorCritic 
-  record_interval: -1 
-  resume: False 
-  resume_path: null
-  run_name:  
-  runner_class_name: runner_class_name 
-  save_interval: 10 
-
-runner_class_name: OnPolicyRunner 
-seed: 1
+runner:
+  max_iterations: 500
+  num_steps_per_env: 100
+  save_interval: 10
