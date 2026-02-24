@@ -1,117 +1,80 @@
 import torch
-from navrl_rl import OnPolicyRunner, PPO, PPOConfig, RunnerConfig
-from navrl_rl.adapters import GenericEnvAdapter
 from tensordict.tensordict import TensorDict
 from torchrl.data import CompositeSpec, UnboundedContinuousTensorSpec
 
+try:
+    from navrl_rl import OnPolicyRunner, PPO, PPOConfig, RunnerConfig
+    from navrl_rl.adapters import TorchRLEnvAdapter
+except ImportError:
+    from navrl_rl.navrl_rl import OnPolicyRunner, PPO, PPOConfig, RunnerConfig
+    from navrl_rl.navrl_rl.adapters import TorchRLEnvAdapter
+
 
 class DummyEnv:
-    """Dummy environment for testing navrl_rl PPO training."""
+    """Minimal TensorDict-native environment for navrl_rl smoke testing."""
 
     def __init__(self, num_envs=2, device="cpu"):
-        self.num_envs = num_envs
+        self.num_envs = int(num_envs)
         self.device = torch.device(device)
-        self._obs_dim = 8
-        self._lidar_shape = (1, 36, 4)
-        self._dyn_shape = (1, 5, 10)
+        self._state_dim = 14
+        self._lidar_dim = PPO.LIDAR_VECTOR_DIM
+        self._dyn_shape = (8, 9)
 
-    def reset(self):
-        return {
-            "state": torch.zeros(self.num_envs, self._obs_dim, device=self.device),
-            "lidar": torch.zeros(self.num_envs, *self._lidar_shape, device=self.device),
-            "dynamic_obstacle": torch.zeros(self.num_envs, *self._dyn_shape, device=self.device),
-        }
+        self.observation_spec = CompositeSpec(
+            {
+                "agents": CompositeSpec(
+                    {
+                        "observation": CompositeSpec(
+                            {
+                                "state": UnboundedContinuousTensorSpec((self._state_dim,), device=device),
+                                "lidar": UnboundedContinuousTensorSpec((self._lidar_dim,), device=device),
+                                "dynamic_obstacle": UnboundedContinuousTensorSpec(self._dyn_shape, device=device),
+                            }
+                        )
+                    }
+                ).expand(self.num_envs)
+            },
+            shape=[self.num_envs],
+            device=device,
+        )
+        self.action_spec = CompositeSpec(
+            {
+                "agents": CompositeSpec({"action": UnboundedContinuousTensorSpec((1, 4), device=device)})
+            }
+        ).expand(self.num_envs)
 
-    def step(self, action):
-        _ = action
-        obs = self.reset()
-        reward = torch.rand(self.num_envs, 1, device=self.device)
+    def _obs(self) -> TensorDict:
+        return TensorDict(
+            {
+                ("agents", "observation", "state"): torch.zeros(self.num_envs, self._state_dim, device=self.device),
+                ("agents", "observation", "lidar"): torch.zeros(self.num_envs, self._lidar_dim, device=self.device),
+                ("agents", "observation", "dynamic_obstacle"): torch.zeros(
+                    self.num_envs, *self._dyn_shape, device=self.device
+                ),
+            },
+            batch_size=[self.num_envs],
+            device=self.device,
+        )
+
+    def reset(self) -> TensorDict:
+        return self._obs()
+
+    def step(self, action_td: TensorDict) -> TensorDict:
+        _ = action_td
+        next_obs = self._obs()
+        next_obs.set(("agents", "reward"), torch.rand(self.num_envs, 1, device=self.device))
         terminated = torch.zeros(self.num_envs, 1, dtype=torch.bool, device=self.device)
         truncated = torch.zeros(self.num_envs, 1, dtype=torch.bool, device=self.device)
-        info = {}
-        return obs, reward, terminated, truncated, info
-
-
-def build_specs(num_envs=2, device="cpu"):
-    obs_spec = CompositeSpec(
-        {
-            "agents": CompositeSpec(
-                {
-                    "observation": CompositeSpec(
-                        {
-                            "state": UnboundedContinuousTensorSpec((8,), device=device),
-                            "lidar": UnboundedContinuousTensorSpec((1, 36, 4), device=device),
-                            "dynamic_obstacle": UnboundedContinuousTensorSpec((1, 5, 10), device=device),
-                        }
-                    )
-                }
-            ).expand(num_envs)
-        },
-        shape=[num_envs],
-        device=device,
-    )
-    action_spec = CompositeSpec(
-        {
-            "agents": CompositeSpec({"action": UnboundedContinuousTensorSpec((1, 4), device=device)})
-        }
-    ).expand(num_envs)
-    return obs_spec, action_spec
-
-
-def obs_to_tensordict(obs, device):
-    num_envs = obs["state"].shape[0]
-    return TensorDict(
-        {
-            "agents": TensorDict(
-                {
-                    "observation": {
-                        "state": obs["state"].to(device),
-                        "lidar": obs["lidar"].to(device),
-                        "dynamic_obstacle": obs["dynamic_obstacle"].to(device),
-                    }
-                },
-                [num_envs],
-                device=device,
-            )
-        },
-        [num_envs],
-        device=device,
-    )
-
-
-def action_from_tensordict(action_td):
-    return action_td["agents", "action"]
-
-
-def step_to_tensordict(next_obs, reward, terminated, truncated, info, device):
-    _ = info
-    num_envs = reward.shape[0]
-    td = TensorDict({}, [num_envs], device=device)
-    td.set(("next", "agents", "observation", "state"), next_obs["state"].to(device))
-    td.set(("next", "agents", "observation", "lidar"), next_obs["lidar"].to(device))
-    td.set(("next", "agents", "observation", "dynamic_obstacle"), next_obs["dynamic_obstacle"].to(device))
-    td.set(("next", "agents", "reward"), reward.to(device))
-    td.set(("next", "terminated"), terminated.to(device))
-    td.set(("next", "truncated"), truncated.to(device))
-    td.set(("next", "done"), (terminated | truncated).to(device))
-    return td
+        next_obs.set(("terminated"), terminated)
+        next_obs.set(("truncated"), truncated)
+        next_obs.set(("done"), terminated | truncated)
+        return TensorDict({"next": next_obs}, batch_size=[self.num_envs], device=self.device)
 
 
 def main():
     device = "cpu"
     env = DummyEnv(num_envs=2, device=device)
-    obs_spec, action_spec = build_specs(num_envs=2, device=device)
-
-    adapter = GenericEnvAdapter(
-        env=env,
-        num_envs=2,
-        observation_spec=obs_spec,
-        action_spec=action_spec,
-        device=device,
-        obs_to_tensordict=obs_to_tensordict,
-        action_from_tensordict=action_from_tensordict,
-        step_to_tensordict=step_to_tensordict,
-    )
+    adapter = TorchRLEnvAdapter(env)
 
     ppo_cfg = PPOConfig()
     runner_cfg = RunnerConfig(num_steps_per_env=32, max_iterations=1, device=device)

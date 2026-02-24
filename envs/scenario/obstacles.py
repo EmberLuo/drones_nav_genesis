@@ -3,7 +3,7 @@ import numpy as np
 import torch
 import genesis as gs
 
-from envs.scenario.utils import gs_rand_float
+from envs.scenario.utils import gs_rand_float, env_ids_include_zero
 
 
 class ObstacleMixin:
@@ -11,14 +11,6 @@ class ObstacleMixin:
         self.enable_shared_map = bool(self.static_obs_cfg.get("enable_shared_map", True))
         self.resample_shared_map_on_reset = bool(self.static_obs_cfg.get("resample_shared_map_on_reset", True))
         self._shared_obstacle_positions = None
-
-    @staticmethod
-    def _env_ids_include_zero(env_ids):
-        if isinstance(env_ids, torch.Tensor):
-            return bool((env_ids == 0).any().item())
-        if isinstance(env_ids, (list, tuple)):
-            return 0 in env_ids
-        return int(env_ids) == 0
 
     def _compute_box_local_vertices(self, width: float, depth: float, height: float) -> np.ndarray:
         hw, hd, hh = width / 2, depth / 2, height / 2
@@ -324,7 +316,7 @@ class ObstacleMixin:
 
         if self.enable_shared_map and len(env_ids) > 0:
             should_resample_shared = self._shared_obstacle_positions is None
-            if self.resample_shared_map_on_reset and self._env_ids_include_zero(env_ids):
+            if self.resample_shared_map_on_reset and env_ids_include_zero(env_ids):
                 should_resample_shared = True
 
             if should_resample_shared:

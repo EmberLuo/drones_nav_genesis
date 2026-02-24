@@ -4,7 +4,6 @@ This module contains functions to process the configuration for the train and ev
 
 import argparse, os, yaml
 from typing import Union
-from collections.abc import Mapping
 from datetime import datetime
 
 
@@ -134,93 +133,3 @@ def _read_all_config(
 
     
     return env_cfg, train_cfg
-
-
-def get_train_cfg(exp_name, max_iterations, current_dir=None, config_name="train_config", subfolder="train"):
-    
-    train_cfg_dict = _get_config(config_name, current_dir, subfolder)
-
-    return train_cfg_dict
-
-
-def get_cfgs(current_dir=None, config_name="env_config", subfolder="envs"):
-    
-    config = _get_config(config_name, current_dir, subfolder)
-
-    env_cfg = config.get("env_cfg", {})
-    if not env_cfg:
-        raise KeyError("Missing required key 'env_cfg' in environment config YAML.")
-
-    obs_cfg = env_cfg["observation"]
-    reward_cfg = env_cfg["reward"]
-    command_cfg = env_cfg["command"]
-
-    return env_cfg, obs_cfg, reward_cfg, command_cfg
-
-
-
-# -------------------utils-------------------
-def recursive_dict_update(d: dict, u: dict) -> dict:
-    """Recursively update a dictionary with another dictionary.
-
-    Parameters
-    ----------
-    d : dict
-        The original dictionary to be updated.
-    u : dict
-        The dictionary with new values to update the original dictionary.
-
-    Returns
-    -------
-    d : dict
-        The updated dictionary.
-
-    """
-    for k, v in u.items():
-        if isinstance(v, Mapping):
-            if not isinstance(d.get(k), Mapping):
-                d[k] = {}
-            d[k] = recursive_dict_update(d.get(k, {}), v)
-        else:
-            d[k] = v
-    return d
-
-def recursive_enum_mapping(d: dict, m: dict) -> dict:
-    """Recursively map enum values in the dictionary.
-
-    Parameters
-    ----------
-    d : dict
-        The original dictionary to be updated.
-    m : dict
-        The dictionary with enum mappings.
-
-    Returns
-    -------
-    d : dict
-        The updated dictionary with enum values.
-
-    """
-    for k, v in d.items():
-        if isinstance(v, Mapping):
-            d[k] = recursive_enum_mapping(d.get(k, {}), m)
-        elif k in m:
-            d[k] = getattr(m[k], v, None)
-            if d[k] is None:
-                raise ValueError(f"Invalid value '{v}' for key '{k}'.")
-    return d
-
-def fix_none_values(d: dict) -> None:
-    """Recursively fix 'None' string values in the dictionary.
-
-    Parameters
-    ----------
-    d : dict
-        The original dictionary to be updated.
-
-    """
-    for k, v in d.items():
-        if isinstance(v, dict):
-            fix_none_values(v)
-        elif v == "None":
-            d[k] = None

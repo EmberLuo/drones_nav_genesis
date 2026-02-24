@@ -81,15 +81,6 @@ class GAE(nn.Module):
         return advantages, returns
 
 
-def make_mlp(num_units):
-    layers = []
-    for n in num_units:
-        layers.append(nn.LazyLinear(n))
-        layers.append(nn.LeakyReLU())
-        layers.append(nn.LayerNorm(n))
-    return nn.Sequential(*layers)
-
-
 def make_batch(tensordict: TensorDict, num_minibatches: int):
     tensordict = tensordict.reshape(-1)
     actual_minibatches = min(num_minibatches, tensordict.shape[0])
@@ -99,4 +90,3 @@ def make_batch(tensordict: TensorDict, num_minibatches: int):
     ).reshape(actual_minibatches, -1)
     for indices in perm:
         yield tensordict[indices]
-

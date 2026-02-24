@@ -65,13 +65,12 @@ class HoverEnv(
         self.state_z_norm = float(self.obs_norm_cfg.get("state_z_norm", 2.0))
         self.state_vel_scale = float(self.obs_norm_cfg.get("state_vel_scale", 0.1))
         self.dyn_obs_xy_norm = float(self.obs_norm_cfg.get("dyn_obs_xy_norm", 3.0))
-        self.dyn_obs_z_norm = float(self.obs_norm_cfg.get("dyn_obs_z_norm", 2.0))
         self.dyn_obs_vel_scale = float(self.obs_norm_cfg.get("dyn_obs_vel_scale", 0.1))
+        self.dyn_obs_max_count = int(obs_cfg.get("dynamic_obstacle", {}).get("max_count", 8))
 
         self.num_actions = int(self.action_cfg["num_actions"])
         self.num_commands = int(self.command_cfg["num_commands"])
 
-        self.simulate_action_latency = bool(self.action_cfg.get("simulate_action_latency", False))
         self.dt = float(self.sim_cfg["dt"])
         self.control_hz = float(self.action_cfg.get("control_hz", 50.0))
         self.hold_steps = max(1, int(self.action_cfg.get("hold_steps", 20)))
@@ -86,10 +85,7 @@ class HoverEnv(
         self.max_episode_length = math.ceil(float(self.episode_cfg["length_s"]) / self.dt)
         self.global_step_counter = 0
 
-        self.obs_scales = obs_cfg.get("obs_scales", {})
         self.reward_scales = dict(reward_cfg["reward_scales"])
-        self.domain_randomization_cfg = env_cfg.get("domain_randomization", {})
-        self.domain_randomization_enabled = bool(self.domain_randomization_cfg.get("enabled", False))
 
         self.base_init_pos = torch.tensor(self.init_state_cfg["base_pos"], device=self.device, dtype=gs.tc_float)
         self.base_init_quat = torch.tensor(self.init_state_cfg["base_quat"], device=self.device, dtype=gs.tc_float)
@@ -235,6 +231,7 @@ class HoverEnv(
         self.base_lin_vel = torch.zeros((self.num_envs, 3), device=self.device, dtype=gs.tc_float)
         self.base_ang_vel = torch.zeros((self.num_envs, 3), device=self.device, dtype=gs.tc_float)
         self.last_base_pos = torch.zeros_like(self.base_pos)
+        self.episode_start_pos = self.base_init_pos.view(1, 3).repeat(self.num_envs, 1).clone()
 
         self.rel_pos = torch.zeros((self.num_envs, 3), device=self.device, dtype=gs.tc_float)
         self.next_rel_pos = torch.zeros_like(self.rel_pos)
@@ -257,19 +254,12 @@ class HoverEnv(
             dtype=gs.tc_float,
         )
 
-        self.lidar_sensor = None
-        self.lidar_wp_mesh = None
-        self._lidar_vertices_cache = None
-        self._lidar_faces_cache = None
-        self._lidar_vertex_tensor = None
-        self._lidar_points_cache = None
-        self._lidar_distances_cache = None
-        self._lidar_cache_valid = False
+        self._init_lidar_state()
 
-        self.lidar_hres = float(self.lidar_cfg.get("hres", 10.0))
-        self.lidar_vbeams = int(self.lidar_cfg.get("vbeams", 4))
-        self.lidar_hbeams = int(360 / self.lidar_hres)
+        self.lidar_hbeams = int(self.lidar_cfg.get("horizontal_line_num", 36))
+        self.lidar_vbeams = int(self.lidar_cfg.get("vertical_line_num", 4))
         self.lidar_range = float(self.lidar_cfg.get("range", 4.0))
+        self.lidar_update_frequency_hz = float(self.lidar_cfg.get("update_frequency_hz", 10.0))
         self.lidar_vertical_fov_deg_min = float(self.lidar_cfg.get("vertical_fov_deg_min", -10.0))
         self.lidar_vertical_fov_deg_max = float(self.lidar_cfg.get("vertical_fov_deg_max", 20.0))
 
@@ -284,46 +274,27 @@ class HoverEnv(
         self.unknown_base = float(lidar_rep_cfg.get("unknown_base", 20.0))
         self.no_hit_threshold = float(lidar_rep_cfg.get("no_hit_threshold", 999.0))
         self.history_sample_interval = max(1, int(round((1.0 / self.history_hz) / self.dt)))
-
-        total_rays = self.lidar_hbeams * self.lidar_vbeams
-        self._lidar_hist_ranges = torch.zeros(
-            self.num_envs,
-            self.history_k,
-            total_rays,
-            device=self.device,
-            dtype=gs.tc_float,
-        )
-        self._lidar_hist_sensor_pos = torch.zeros(
-            self.num_envs,
-            self.history_k,
-            3,
-            device=self.device,
-            dtype=gs.tc_float,
-        )
-        self._lidar_hist_sensor_quat = torch.zeros(
-            self.num_envs,
-            self.history_k,
-            4,
-            device=self.device,
-            dtype=gs.tc_float,
-        )
-        self._lidar_hist_valid = torch.zeros(
-            self.num_envs,
-            self.history_k,
-            device=self.device,
-            dtype=torch.bool,
-        )
-        self._lidar_hist_head = torch.zeros(self.num_envs, device=self.device, dtype=gs.tc_int)
+        self.lidar_num_rays = max(1, self.lidar_hbeams * self.lidar_vbeams)
+        self._lidar_hist_ranges = None
+        self._lidar_hist_sensor_pos = None
+        self._lidar_hist_sensor_quat = None
+        self._lidar_hist_valid = None
+        self._lidar_hist_head = None
+        self._lidar_hist_ray_dirs = None
+        self._lidar_hist_ray_valid = None
+        self._lidar_hist_ray_ref = None
+        self._lidar_hist_ray_head = None
 
         self._setup_lidar_sensor()
-        self._build_ray_dirs_sensor_frame()
+        self._initialize_lidar_runtime_buffers()
 
         self.num_dynamic_obstacles = getattr(self, "num_dynamic_obstacles", 0)
 
-        if self.use_sector_representation:            self.observation_spec = ObsSpec(
+        if self.use_sector_representation:
+            self.observation_spec = ObsSpec(
                 num_envs=self.num_envs,
                 lidar_sector_dim=self.lidar_sector_dim,
-                num_dynamic_obstacles=self.num_dynamic_obstacles,
+                dyn_obs_max_count=self.dyn_obs_max_count,
                 device=str(self.device),
             )
         else:
@@ -331,7 +302,7 @@ class HoverEnv(
                 num_envs=self.num_envs,
                 lidar_hbeams=self.lidar_hbeams,
                 lidar_vbeams=self.lidar_vbeams,
-                num_dynamic_obstacles=self.num_dynamic_obstacles,
+                dyn_obs_max_count=self.dyn_obs_max_count,
                 device=str(self.device),
             )
         self.action_spec = ActionSpec(num_envs=self.num_envs, action_dim=self.num_actions)
@@ -346,6 +317,7 @@ class HoverEnv(
         respawn_pos = self._sample_respawn_outside_obstacle_region(envs_idx)
         self.base_pos[envs_idx] = respawn_pos
         self.last_base_pos[envs_idx] = respawn_pos
+        self.episode_start_pos[envs_idx] = respawn_pos
         self.base_quat[envs_idx] = self.base_init_quat.reshape(1, -1)
 
         self.drone.set_pos(self.base_pos[envs_idx], zero_velocity=True, envs_idx=envs_idx)

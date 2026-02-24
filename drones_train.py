@@ -6,12 +6,13 @@ from pathlib import Path
 
 import torch
 from envs.hover_env import HoverEnv
-from navrl_rl.navrl_rl import PPO, PPOConfig, RunnerConfig, OnPolicyRunner, ActorConfig, CriticConfig
+from navrl_rl.navrl_rl import PPO
 from navrl_rl.navrl_rl.adapters import TorchRLEnvAdapter
 
 import genesis as gs
 from datetime import datetime
 from utils.config import process_config
+from utils.rl_builder import build_policy_and_runner
 
 
 def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
@@ -43,15 +44,17 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
     obs_zero = env.observation_spec.zero(device=str(env.device))
     if not bool(getattr(env, "use_sector_representation", False)):
         raise ValueError("Vector-lidar network requires use_sector_representation=true.")
-    if int(getattr(env, "lidar_sector_dim", -1)) != 3200:
+    lidar_vector_dim = int(getattr(PPO, "LIDAR_VECTOR_DIM", 3200))
+    if int(getattr(env, "lidar_sector_dim", -1)) != lidar_vector_dim:
         raise ValueError(
-            f"Vector-lidar network requires lidar_sector_dim=3200, got {getattr(env, 'lidar_sector_dim', None)}."
+            f"Vector-lidar network requires lidar_sector_dim={lidar_vector_dim}, "
+            f"got {getattr(env, 'lidar_sector_dim', None)}."
         )
-    lidar_shape = (num_envs, 3200)
+    lidar_shape = (num_envs, lidar_vector_dim)
     required_obs_shapes = {
         ("agents", "observation", "state"): (num_envs, 14),
         ("agents", "observation", "lidar"): lidar_shape,
-        ("agents", "observation", "dynamic_obstacle"): (num_envs, 1, int(env.num_dynamic_obstacles), 10),
+        ("agents", "observation", "dynamic_obstacle"): (num_envs, int(env.dyn_obs_max_count), 9),
     }
     for key, expected_shape in required_obs_shapes.items():
         value = obs_zero.get(key)
@@ -89,6 +92,11 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
         f"distance_cap_m={env.distance_cap_m}, unknown_base={env.unknown_base}, "
         f"no_hit_threshold={env.no_hit_threshold}, sample_interval={env.history_sample_interval}"
     )
+    print(
+        "[preflight] dyn_obs="
+        f"max_count={getattr(env, 'dyn_obs_max_count', 0)}, "
+        "feature_dim=9"
+    )
     print("[preflight] vector_lidar_net=True, shared_backbone=False, action_head=beta")
     return strict_finite_monitor
 
@@ -105,7 +113,7 @@ def main():
     parser.add_argument("-e", "--exp_name", type=str, default="waypoint_passing")
     parser.add_argument("-v", "--vis", action="store_true", default=False)
     parser.add_argument("-B", "--num_envs", type=int, default=1024)
-    parser.add_argument("--max_iterations", type=int, default=30000)
+    parser.add_argument("--max_iterations", type=int, default=3000)
     parser.add_argument(
         "--resume_ckpt",
         type=str,
@@ -145,59 +153,14 @@ def main():
     # 包装为 TorchRLEnvAdapter
     env_adapter = TorchRLEnvAdapter(env)
 
-    # 提取算法配置
-    algo_cfg = train_cfg.get("algorithm", train_cfg)
-    policy_cfg = train_cfg.get("policy", {})
-
-    actor_hidden_dims = policy_cfg.get("actor_hidden_dims", [256, 256, 128])
-    critic_hidden_dims = policy_cfg.get("critic_hidden_dims", actor_hidden_dims)
-    if actor_hidden_dims != critic_hidden_dims:
-        print(
-            f"[INFO] actor_hidden_dims={actor_hidden_dims}, critic_hidden_dims={critic_hidden_dims} "
-            "(network_arch active: these fields are deprecated for network topology)."
-        )
-
-    # 构建 PPOConfig（使用嵌套 dataclass）
-    ppo_cfg = PPOConfig(
-        actor=ActorConfig(
-            learning_rate=algo_cfg.get("learning_rate", 0.0003),
-            clip_ratio=algo_cfg.get("clip_param", 0.2),
-        ),
-        critic=CriticConfig(
-            learning_rate=algo_cfg.get("learning_rate", 0.0003),
-            clip_ratio=algo_cfg.get("clip_param", 0.2),
-        ),
-        entropy_loss_coefficient=algo_cfg.get("entropy_coef", 0.002),
-        training_epoch_num=algo_cfg.get("num_learning_epochs", 5),
-        num_minibatches=algo_cfg.get("num_mini_batches", 4),
-        gamma=algo_cfg.get("gamma", 0.99),
-        lam=algo_cfg.get("lam", 0.95),
-        max_grad_norm=algo_cfg.get("max_grad_norm", 1.0),
-        log_ratio_clip=algo_cfg.get("log_ratio_clip", 20.0),
-        action_eps=algo_cfg.get("action_eps", 1e-4),
-        skip_nonfinite_update=bool(algo_cfg.get("skip_nonfinite_update", True)),
-        mlp_hidden_dims=list(actor_hidden_dims),
-    )
-
-    runner_cfg = RunnerConfig(
-        num_steps_per_env=train_cfg.get("runner", {}).get("num_steps_per_env", 100),
-        max_iterations=args.max_iterations,
-        save_interval=train_cfg.get("runner", {}).get("save_interval", 100),
-        gamma=algo_cfg.get("gamma", 0.99),
-        lam=algo_cfg.get("lam", 0.95),
+    algo_cfg, _, runner_cfg, policy, runner = build_policy_and_runner(
+        train_cfg=train_cfg,
+        env_adapter=env_adapter,
         device="cuda:0",
         log_dir=log_dir,
+        max_iterations=args.max_iterations,
     )
     strict_finite_monitor = _run_preflight_checks(env, algo_cfg, runner_cfg, args)
-
-    # 创建 PPO 和 Runner
-    policy = PPO(
-        ppo_cfg,
-        env_adapter.observation_spec,
-        env_adapter.action_spec,
-        device="cuda:0"
-    )
-    runner = OnPolicyRunner(env_adapter, policy, runner_cfg)
 
     if args.resume_ckpt:
         resume_path = Path(args.resume_ckpt)

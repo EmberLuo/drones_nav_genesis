@@ -69,6 +69,14 @@ class OnPolicyRunner:
             "finite_ratio": float(torch.isfinite(tensor).float().mean().item()),
         }
 
+    @staticmethod
+    def _episode_metric_tag(key: str) -> str:
+        if key.startswith("rew_"):
+            return f"Episode/Reward/{key[4:]}"
+        if key == "nonfinite_control":
+            return "Episode/Diagnostics/nonfinite_control"
+        return f"Episode/Metrics/{key}"
+
     def _update_collect_stats(self, action_td, next_td):
         action = action_td.get(("agents", "action"), None)
         reward = next_td.get(("agents", "reward"), None)
@@ -248,23 +256,24 @@ class OnPolicyRunner:
         print("\n".join(log_parts))
 
         if self._tb_writer is not None:
-            step = self._tot_timesteps
-            self._tb_writer.add_scalar("train/actor_loss", float(actor_loss), step)
-            self._tb_writer.add_scalar("train/critic_loss", float(critic_loss), step)
-            self._tb_writer.add_scalar("train/entropy", float(entropy), step)
-            self._tb_writer.add_scalar("train/feature_grad_norm", float(feature_grad_norm), step)
-            self._tb_writer.add_scalar("train/actor_grad_norm", float(actor_grad_norm), step)
-            self._tb_writer.add_scalar("train/critic_grad_norm", float(critic_grad_norm), step)
-            self._tb_writer.add_scalar("train/skipped_update", float(skipped_update), step)
-            self._tb_writer.add_scalar("perf/fps", float(fps), step)
-            self._tb_writer.add_scalar("perf/collection_time_s", float(collection_time), step)
-            self._tb_writer.add_scalar("perf/learn_time_s", float(learn_time), step)
+            step = self._iter
+            self._tb_writer.add_scalar("Loss/actor", float(actor_loss), step)
+            self._tb_writer.add_scalar("Loss/critic", float(critic_loss), step)
+            self._tb_writer.add_scalar("Loss/entropy", float(entropy), step)
+            self._tb_writer.add_scalar("Loss/skipped_update", float(skipped_update), step)
+            self._tb_writer.add_scalar("Policy/feature_grad_norm", float(feature_grad_norm), step)
+            self._tb_writer.add_scalar("Policy/actor_grad_norm", float(actor_grad_norm), step)
+            self._tb_writer.add_scalar("Policy/critic_grad_norm", float(critic_grad_norm), step)
+            self._tb_writer.add_scalar("Perf/fps", float(fps), step)
+            self._tb_writer.add_scalar("Perf/collection_time_s", float(collection_time), step)
+            self._tb_writer.add_scalar("Perf/learn_time_s", float(learn_time), step)
             if len(self._rewbuffer) > 0:
-                self._tb_writer.add_scalar("train/mean_reward", float(mean_reward), step)
-                self._tb_writer.add_scalar("train/mean_episode_length", float(mean_ep_len), step)
+                self._tb_writer.add_scalar("Train/mean_reward", float(mean_reward), step)
+                self._tb_writer.add_scalar("Train/mean_episode_length", float(mean_ep_len), step)
                 for key, values in self._episode_metric_buffers.items():
                     if len(values) > 0:
-                        self._tb_writer.add_scalar(f"train/{key}", float(sum(values) / len(values)), step)
+                        tag = self._episode_metric_tag(key)
+                        self._tb_writer.add_scalar(tag, float(sum(values) / len(values)), step)
             self._tb_writer.flush()
 
     def save(self, path: str):

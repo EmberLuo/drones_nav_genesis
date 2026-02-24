@@ -11,17 +11,6 @@ algorithm:
   num_learning_epochs: 4
   num_mini_batches: 32
 
-policy:
-  # Deprecated for network_arch topology (kept for backward compatibility).
-  actor_hidden_dims: [256, 512, 128]
-  # Deprecated for network_arch topology (kept for backward compatibility).
-  critic_hidden_dims: [256, 512, 128]
-  network_arch:
-    enabled: true
-    lidar_encoder: [128, 64, 64]
-    fusion: [128, 256, 256, 128]
-    dynamic_obstacle_encoder: [128, 64]
-
 runner:
   max_iterations: 500
   num_steps_per_env: 100

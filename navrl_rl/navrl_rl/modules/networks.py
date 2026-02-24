@@ -34,7 +34,7 @@ def make_lidar_vector_encoder() -> nn.Module:
 
 def make_dynamic_obstacle_vector_encoder() -> nn.Module:
     return nn.Sequential(
-        Rearrange("n c w h -> n (c w h)"),
+        Rearrange("n k m -> n (k m)"),
         nn.LazyLinear(128),
         nn.ELU(),
         nn.LayerNorm(128),

@@ -1,8 +1,7 @@
-from .rl_ops import GAE, ValueNorm, make_batch, make_mlp
+from .rl_ops import GAE, ValueNorm, make_batch
 
 __all__ = [
     "GAE",
     "ValueNorm",
     "make_batch",
-    "make_mlp",
 ]

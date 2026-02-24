@@ -34,45 +34,15 @@ Requirements:
 - `env.step()` output must already satisfy the complete `next` contract above.
 - `env` provides `observation_spec`, `action_spec`, `num_envs`, and `device`.
 
-## GenericEnvAdapter
+## Custom adapters
 
-Use this for any environment with `reset()/step()` where observation/action are not TensorDict-native.
+If your simulator is not TensorDict-native, implement an adapter by subclassing `BaseEnvAdapter`.
 
-```python
-from navrl_rl.adapters import GenericEnvAdapter
+Required methods/properties:
 
-adapter = GenericEnvAdapter(
-    env=env,
-    num_envs=num_envs,
-    observation_spec=observation_spec,
-    action_spec=action_spec,
-    device=device,
-    obs_to_tensordict=obs_to_tensordict,
-    action_from_tensordict=action_from_tensordict,
-    step_to_tensordict=step_to_tensordict,
-)
-```
-
-Required mapping functions:
-
-- `obs_to_tensordict(obs, device) -> TensorDict`
-- `action_from_tensordict(td_action) -> env_action`
-- `step_to_tensordict(next_obs, reward, terminated, truncated, info, device) -> TensorDict`
-
-`step_to_tensordict(...)` must return a transition TensorDict that satisfies the complete `next` contract.
-The adapter does not merge or infer `done/terminated/truncated` semantics.
-
-## Genesis-world integration (minimal mapping template)
-
-For `genesis-world`, keep simulator code outside `navrl_rl` and only implement three mappings:
-
-1. Convert genesis observation into:
-   - `("next", "agents", "observation", "state")`
-   - `("next", "agents", "observation", "lidar")`
-   - `("next", "agents", "observation", "dynamic_obstacle")`
-2. Convert policy output `("agents", "action")` into simulator action format.
-3. Convert `(next_obs, reward, terminated, truncated, info)` into:
-   - `("next", "agents", "reward")`
-   - `("next", "done")`
-   - `("next", "terminated")`
-   - `("next", "truncated")`
+- `reset() -> TensorDict`
+- `step(action_td) -> TensorDict` (must satisfy the complete `next` contract)
+- `observation_spec`
+- `action_spec`
+- `num_envs`
+- `device`

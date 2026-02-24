@@ -29,7 +29,6 @@ env_cfg:
   action:
     num_actions: 4
     clip_actions: 1.0
-    max_throttle: 1.0
     max_roll_rate: 15.0
     max_pitch_rate: 15.0
     max_yaw_rate: 5.0
@@ -99,11 +98,10 @@ env_cfg:
         drone_radius: 0.2
 
   lidar:
-    type: simple_grid
+    type: mid360
     range: 4.0
     max_range: 30.0
-    hres: 10.0
-    vbeams: 4
+    update_frequency_hz: 10.0
     horizontal_line_num: 36
     vertical_line_num: 4
     horizontal_fov_deg_min: -180.0
@@ -133,8 +131,9 @@ env_cfg:
       state_z_norm: 2.0
       state_vel_scale: 0.1
       dyn_obs_xy_norm: 3.0
-      dyn_obs_z_norm: 2.0
       dyn_obs_vel_scale: 0.1
+    dynamic_obstacle:
+      max_count: 8
     goal_sampling:
       max_attempts: 20
       safety_margin: 0.5
@@ -143,24 +142,16 @@ env_cfg:
   reward:
     height_range: [0.2, 4.0]
     esdf_k: 2.0
-    v_max: 3.0
+    v_max: 10.0
     reward_scales:
       target: 10.0
       smooth: -0.1
       safety: 1.0
-      vel: 1.0
+      vel: 0.01
       height_penalty: -8.0
       yaw: 0.01
       crash: -10.0
       thrust: -0.1
-
-  domain_randomization:
-    enabled: false
-    action:
-      thrust_scale: [1.0, 1.0]
-      bodyrate_scale: [1.0, 1.0]
-    dynamics:
-      drag_scale: [1.0, 1.0]
 
   command:
     num_commands: 3

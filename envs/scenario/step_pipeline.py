@@ -75,10 +75,6 @@ class StepPipelineMixin:
         self._mark_nonfinite_control(nonfinite_mask)
         self.drone.set_propellels_rpm(rpm)
 
-    def _apply_domain_randomization_step_hook(self):
-        # Placeholder for future domain randomization integration.
-        return
-
     def _physics_step(self):
         if self.target is not None:
             self.target.set_pos(self.commands, zero_velocity=True, envs_idx=self._all_env_ids)
@@ -156,7 +152,6 @@ class StepPipelineMixin:
                 break
 
             self._invalidate_lidar_scan_cache()
-            self._apply_domain_randomization_step_hook()
             self._apply_action(action_td, frozen_mask=done_out)
             self._physics_step()
             self._post_physics_update()

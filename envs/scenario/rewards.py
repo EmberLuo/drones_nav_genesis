@@ -41,9 +41,11 @@ class RewardMixin:
         return crash_rew
 
     def _min_static_obstacle_distance(self) -> torch.Tensor:
-        # Raw lidar distance is normalised into [0, 1]; convert back to metres.
+        if hasattr(self, "_get_lidar_min_distance_m"):
+            return self._get_lidar_min_distance_m()
+        # Fallback for legacy implementations.
         lidar_distances = self._get_lidar_distances() * self.lidar_range
-        return lidar_distances.amin(dim=(1, 2, 3))
+        return lidar_distances.reshape(self.num_envs, -1).amin(dim=1)
 
     def _min_dynamic_obstacle_distance(self) -> torch.Tensor:
         if not getattr(self, "enable_dynamic_obstacles", False) or self.num_dynamic_obstacles == 0:
@@ -62,7 +64,7 @@ class RewardMixin:
         return 1.0 - torch.exp(-k * min_distances.square())
 
     def _reward_vel(self):
-        v_max = self.reward_cfg.get("v_max", 3.0)
+        v_max = self.reward_cfg.get("v_max", 10.0)
         speed = torch.norm(self.base_lin_vel, dim=1)
         excess = torch.clamp(speed - v_max, min=0.0)
         return -torch.exp(excess) + 1.0

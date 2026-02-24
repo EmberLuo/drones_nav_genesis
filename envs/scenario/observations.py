@@ -12,14 +12,14 @@ class ObsSpec:
         lidar_hbeams: int | None = None,
         lidar_vbeams: int | None = None,
         lidar_sector_dim: int | None = None,
-        num_dynamic_obstacles: int = 0,
+        dyn_obs_max_count: int = 0,
         device: str = "cpu",
     ):
         self.num_envs = num_envs
         self.lidar_hbeams = lidar_hbeams
         self.lidar_vbeams = lidar_vbeams
         self.lidar_sector_dim = lidar_sector_dim
-        self.num_dynamic_obstacles = num_dynamic_obstacles
+        self.dyn_obs_max_count = dyn_obs_max_count
         self.device = device
 
     def zero(self, device: str = None) -> TensorDict:
@@ -48,9 +48,8 @@ class ObsSpec:
                 ("agents", "observation", "lidar"): lidar_zeros,
                 ("agents", "observation", "dynamic_obstacle"): torch.zeros(
                     self.num_envs,
-                    1,
-                    self.num_dynamic_obstacles,
-                    10,
+                    self.dyn_obs_max_count,
+                    9,
                     dtype=torch.float32,
                     device=target_device,
                 ),
@@ -81,6 +80,30 @@ class ActionSpec:
 
 
 class ObservationMixin:
+    def _build_goal_frame_rot_world_to_goal(self) -> torch.Tensor:
+        origin = self.episode_start_pos.to(torch.float32)
+        goal_world = self.commands.to(torch.float32)
+        to_goal = goal_world - origin
+
+        x_axis = torch.zeros((self.num_envs, 3), device=self.device, dtype=torch.float32)
+        x_axis[:, :2] = to_goal[:, :2]
+        xy_norm = torch.norm(x_axis[:, :2], dim=1, keepdim=True)
+        default_x = torch.tensor([1.0, 0.0, 0.0], device=self.device, dtype=torch.float32).view(1, 3)
+        valid_x = (xy_norm > 1e-6).expand(-1, 3)
+        x_axis = torch.where(valid_x, x_axis / xy_norm.clamp(min=1e-6), default_x.expand(self.num_envs, -1))
+
+        y_axis = torch.stack(
+            [-x_axis[:, 1], x_axis[:, 0], torch.zeros(self.num_envs, device=self.device, dtype=torch.float32)],
+            dim=1,
+        )
+        y_axis = y_axis / torch.norm(y_axis[:, :2], dim=1, keepdim=True).clamp(min=1e-6)
+
+        z_axis = torch.zeros((self.num_envs, 3), device=self.device, dtype=torch.float32)
+        z_axis[:, 2] = 1.0
+
+        # Rows are goal-frame basis vectors represented in world frame.
+        return torch.stack([x_axis, y_axis, z_axis], dim=1)
+
     def _build_state_obs_14(self) -> torch.Tensor:
         """14-D proprioceptive state matching the paper's observation space.
 
@@ -118,46 +141,47 @@ class ObservationMixin:
         return state_obs
 
     def _build_dynobs_obs(self) -> torch.Tensor:
+        n_d = int(getattr(self, "dyn_obs_max_count", 0))
+        dyn_obs = torch.zeros((self.num_envs, n_d, 9), device=self.device, dtype=torch.float32)
+        if n_d <= 0:
+            return dyn_obs
         if self.num_dynamic_obstacles == 0 or not getattr(self, "enable_dynamic_obstacles", False):
-            return torch.zeros(self.num_envs, 1, 0, 10, device=self.device, dtype=torch.float32)
+            return dyn_obs
 
-        obs_pos = self.dyn_obs_state
-        obs_vel = self.dyn_obs_vel
-        obs_sizes = self.dyn_obs_sizes_tensor
-        obs_is_2d = self.dyn_obs_is_2d_tensor
+        k = min(n_d, int(self.num_dynamic_obstacles))
+        if k <= 0:
+            return dyn_obs
 
-        obs_pos = obs_pos.unsqueeze(0).expand(self.num_envs, -1, -1)
-        obs_vel = obs_vel.unsqueeze(0).expand(self.num_envs, -1, -1)
-        obs_sizes = obs_sizes.unsqueeze(0).expand(self.num_envs, -1, -1)
-        obs_is_2d = obs_is_2d.unsqueeze(0).expand(self.num_envs, -1)
+        obs_pos_all = self.dyn_obs_state.to(torch.float32).unsqueeze(0).expand(self.num_envs, -1, -1)
+        obs_vel_all = self.dyn_obs_vel.to(torch.float32).unsqueeze(0).expand(self.num_envs, -1, -1)
+        obs_size_all = self.dyn_obs_sizes_tensor.to(torch.float32).unsqueeze(0).expand(self.num_envs, -1, -1)
 
-        drone_pos = self.base_pos.unsqueeze(1)
-        rel_pos = obs_pos - drone_pos
-        rel_pos_norm = torch.norm(rel_pos, dim=2, keepdim=True).clamp(min=1e-6)
-        rel_pos_unit = rel_pos / rel_pos_norm
+        distances = torch.cdist(self.base_pos.to(torch.float32), self.dyn_obs_state.to(torch.float32))
+        distances = torch.nan_to_num(distances, nan=float("inf"), posinf=float("inf"), neginf=0.0)
+        _, topk_idx = torch.topk(distances, k=k, dim=1, largest=False, sorted=True)
 
-        rel_dist_xy = torch.norm(rel_pos[:, :, :2], dim=2, keepdim=True) / self.dyn_obs_xy_norm
-        rel_dist_z = rel_pos[:, :, 2:3] / self.dyn_obs_z_norm
+        gather_idx = topk_idx.unsqueeze(-1).expand(-1, -1, 3)
+        obs_pos = torch.gather(obs_pos_all, dim=1, index=gather_idx)
+        obs_vel = torch.gather(obs_vel_all, dim=1, index=gather_idx)
+        obs_size = torch.gather(obs_size_all, dim=1, index=gather_idx)
 
-        drone_vel = self.base_lin_vel.unsqueeze(1)
-        rel_vel = obs_vel - drone_vel
+        rel_pos_world = obs_pos - self.base_pos.to(torch.float32).unsqueeze(1)
+        rel_vel_world = obs_vel - self.base_lin_vel.to(torch.float32).unsqueeze(1)
+        rot_world_to_goal = self._build_goal_frame_rot_world_to_goal()
+        rel_pos_goal = torch.einsum("nij,nkj->nki", rot_world_to_goal, rel_pos_world)
+        rel_vel_goal = torch.einsum("nij,nkj->nki", rot_world_to_goal, rel_vel_world)
 
-        width_or_radius = obs_sizes[:, :, 0]
-        height_or_is_2d = obs_is_2d
+        dist = torch.norm(rel_pos_goal, dim=2, keepdim=True).clamp(min=1e-6)
+        dir_vec = rel_pos_goal / dist
+        dist_scaled = (dist / float(self.dyn_obs_xy_norm)).clamp(0.0, 1.0)
+        vel_scaled = rel_vel_goal * float(self.dyn_obs_vel_scale)
 
-        dyn_obs = torch.cat(
-            [
-                rel_pos_unit,
-                rel_dist_xy.clamp(0, 1),
-                rel_dist_z.clamp(-1, 1),
-                rel_vel * self.dyn_obs_vel_scale,
-                width_or_radius.unsqueeze(-1),
-                height_or_is_2d.unsqueeze(-1),
-            ],
-            dim=-1,
-        )
-
-        return dyn_obs.unsqueeze(1)
+        height = obs_size[:, :, 2:3]
+        width = obs_size[:, :, 0:1]
+        features = torch.cat([dir_vec, dist_scaled, vel_scaled, height, width], dim=-1)
+        features = torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+        dyn_obs[:, :k, :] = features
+        return dyn_obs
 
     def _build_obs_tensordict(self) -> TensorDict:
         if bool(getattr(self, "use_sector_representation", False)):
@@ -184,7 +208,7 @@ class ObservationMixin:
         required_keys = {
             ("next", "agents", "observation", "state"): (n_envs, 14),
             ("next", "agents", "observation", "lidar"): lidar_shape,
-            ("next", "agents", "observation", "dynamic_obstacle"): (n_envs, 1, self.num_dynamic_obstacles, 10),
+            ("next", "agents", "observation", "dynamic_obstacle"): (n_envs, self.dyn_obs_max_count, 9),
             ("next", "agents", "reward"): (n_envs, 1),
             ("next", "done"): (n_envs, 1),
             ("next", "terminated"): (n_envs, 1),

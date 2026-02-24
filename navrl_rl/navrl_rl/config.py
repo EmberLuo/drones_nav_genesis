@@ -18,8 +18,6 @@ class CriticConfig:
 class PPOConfig:
     actor: ActorConfig = field(default_factory=ActorConfig)
     critic: CriticConfig = field(default_factory=CriticConfig)
-    # Deprecated by lidar_vec_unshared_v1 architecture; kept for compatibility.
-    mlp_hidden_dims: list[int] = field(default_factory=lambda: [256, 256, 128])
     entropy_loss_coefficient: float = 1e-3
     training_epoch_num: int = 4
     num_minibatches: int = 16
@@ -36,7 +34,5 @@ class RunnerConfig:
     num_steps_per_env: int = 32
     max_iterations: int = 10000
     save_interval: int = 1000
-    gamma: float = 0.99
-    lam: float = 0.95
     device: str = "cpu"
     log_dir: Optional[str] = None

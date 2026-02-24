@@ -16,9 +16,12 @@ from ..modules.networks import (
 )
 from ..utils.rl_ops import GAE, ValueNorm, make_batch
 
+LIDAR_VECTOR_DIM = 3200
+
 
 class PPO(TensorDictModuleBase):
-    ARCH_VERSION = "lidar_vec_unshared_v1"
+    ARCH_VERSION = "lidar_vec_dynobs9_topk_goalframe_v2"
+    LIDAR_VECTOR_DIM = LIDAR_VECTOR_DIM
 
     REQUIRED_OBS_KEYS = (
         ("agents", "observation", "state"),
@@ -58,9 +61,9 @@ class PPO(TensorDictModuleBase):
         except TypeError:
             dummy_input = observation_spec.zero()
         lidar_example = dummy_input.get(("agents", "observation", "lidar"))
-        if lidar_example.dim() != 2 or int(lidar_example.shape[-1]) != 3200:
+        if lidar_example.dim() != 2 or int(lidar_example.shape[-1]) != self.LIDAR_VECTOR_DIM:
             raise RuntimeError(
-                "This network requires vectorized lidar with shape (N, 3200), "
+                f"This network requires vectorized lidar with shape (N, {self.LIDAR_VECTOR_DIM}), "
                 f"but got shape={tuple(lidar_example.shape)}."
             )
         self.actor_backbone = TensorDictSequential(

@@ -6,7 +6,7 @@
 
 - NavRL PPO core with TensorDict/TorchRL interfaces.
 - `OnPolicyRunner` for collect + learn loops.
-- `TorchRLEnvAdapter` and `GenericEnvAdapter` for environment integration.
+- `TorchRLEnvAdapter` for environment integration.
 - `RolloutStorage` for on-policy trajectories.
 - Vendored `tensordict` and `torchrl` support under `vendor/`.
 - `isaac-training`-style strict batch contract: training data must always include full `next` subtree.
