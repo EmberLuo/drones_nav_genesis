@@ -11,7 +11,7 @@ class StepPipelineMixin:
             self.nonfinite_control_count[nonfinite_mask] += 1.0
             self.nonfinite_control_total += num_nonfinite
 
-    def _apply_action(self, action_td: TensorDict):
+    def _apply_action(self, action_td: TensorDict, frozen_mask: torch.Tensor | None = None):
         raw_actions = action_td["agents", "action"]
         raw_actions = torch.nan_to_num(raw_actions, nan=0.5, posinf=1.0, neginf=0.0)
         raw_actions = torch.clamp(raw_actions, 0.0, 1.0)
@@ -63,8 +63,21 @@ class StepPipelineMixin:
         if nonfinite_mask.any():
             rpm[nonfinite_mask] = 0.0
 
+        if frozen_mask is not None and frozen_mask.any():
+            self.actions[frozen_mask] = 0.0
+            self.throttle_cmd[frozen_mask] = 0.0
+            self.roll_rate_cmd[frozen_mask] = 0.0
+            self.pitch_rate_cmd[frozen_mask] = 0.0
+            self.yaw_rate_cmd[frozen_mask] = 0.0
+            rpm[frozen_mask] = 0.0
+            nonfinite_mask[frozen_mask] = False
+
         self._mark_nonfinite_control(nonfinite_mask)
         self.drone.set_propellels_rpm(rpm)
+
+    def _apply_domain_randomization_step_hook(self):
+        # Placeholder for future domain randomization integration.
+        return
 
     def _physics_step(self):
         if self.target is not None:
@@ -97,12 +110,15 @@ class StepPipelineMixin:
         envs_idx = self._at_target()
         self._resample_commands(envs_idx)
 
-    def _compute_rewards(self):
+    def _compute_rewards(self, active_mask: torch.Tensor | None = None):
         self.rew_buf[:] = 0.0
         for name, reward_func in self.reward_functions.items():
             rew = reward_func() * self.reward_scales[name]
             self.rew_buf += rew
-            self.episode_sums[name] += rew
+            if active_mask is None:
+                self.episode_sums[name] += rew
+            else:
+                self.episode_sums[name][active_mask] += rew[active_mask]
 
         return self.rew_buf
 
@@ -129,28 +145,40 @@ class StepPipelineMixin:
         return transition
 
     def _step_pipeline(self, action_td: TensorDict) -> TensorDict:
-        self._invalidate_lidar_scan_cache()
+        rew_out = torch.zeros((self.num_envs,), device=self.device, dtype=self.rew_buf.dtype)
+        done_out = torch.zeros((self.num_envs,), device=self.device, dtype=torch.bool)
+        terminated_out = torch.zeros((self.num_envs,), device=self.device, dtype=torch.bool)
+        truncated_out = torch.zeros((self.num_envs,), device=self.device, dtype=torch.bool)
 
-        self._apply_action(action_td)
-        self._physics_step()
-        self._post_physics_update()
+        for _ in range(int(getattr(self, "hold_steps", 1))):
+            active_mask = ~done_out
+            if not active_mask.any():
+                break
 
-        dyn_obs_collision = self._check_dyn_obs_collision()
-        done, terminated, truncated = self._compute_done(dyn_obs_collision)
-        nonfinite_control = getattr(self, "_nonfinite_control_mask", None)
-        if nonfinite_control is not None and nonfinite_control.any():
-            terminated = terminated | nonfinite_control
-            done = done | nonfinite_control
-            if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):
-                self.termination_reasons["nonfinite_control"] = nonfinite_control
+            self._invalidate_lidar_scan_cache()
+            self._apply_domain_randomization_step_hook()
+            self._apply_action(action_td, frozen_mask=done_out)
+            self._physics_step()
+            self._post_physics_update()
+            self._invalidate_lidar_scan_cache()
 
-        self._compute_rewards()
-        self.last_actions[:] = self.actions
+            dyn_obs_collision = self._check_dyn_obs_collision()
+            done, terminated, truncated = self._compute_done(dyn_obs_collision)
+            nonfinite_control = getattr(self, "_nonfinite_control_mask", None)
+            if nonfinite_control is not None and nonfinite_control.any():
+                terminated = terminated | nonfinite_control
+                done = done | nonfinite_control
+                if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):
+                    self.termination_reasons["nonfinite_control"] = nonfinite_control
 
-        done_out = done.clone()
-        terminated_out = terminated.clone()
-        truncated_out = truncated.clone()
-        rew_out = self.rew_buf.clone()
+            self._compute_rewards(active_mask=active_mask)
+            rew_out[active_mask] += self.rew_buf[active_mask]
+            self.last_actions[active_mask] = self.actions[active_mask]
+
+            new_done = active_mask & done
+            done_out |= new_done
+            terminated_out |= active_mask & terminated
+            truncated_out |= active_mask & truncated
 
         if done_out.any():
             self._auto_reset_done_envs(done_out)

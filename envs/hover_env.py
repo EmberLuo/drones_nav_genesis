@@ -73,11 +73,23 @@ class HoverEnv(
 
         self.simulate_action_latency = bool(self.action_cfg.get("simulate_action_latency", False))
         self.dt = float(self.sim_cfg["dt"])
+        self.control_hz = float(self.action_cfg.get("control_hz", 50.0))
+        self.hold_steps = max(1, int(self.action_cfg.get("hold_steps", 20)))
+        self.policy_dt = self.hold_steps * self.dt
+        self.effective_control_hz = 1.0 / self.policy_dt
+        target_policy_dt = 1.0 / self.control_hz
+        if abs(self.policy_dt - target_policy_dt) > 1e-8:
+            raise ValueError(
+                "Inconsistent control timing: hold_steps * dt must equal 1 / control_hz. "
+                f"got hold_steps={self.hold_steps}, dt={self.dt}, control_hz={self.control_hz}."
+            )
         self.max_episode_length = math.ceil(float(self.episode_cfg["length_s"]) / self.dt)
         self.global_step_counter = 0
 
         self.obs_scales = obs_cfg.get("obs_scales", {})
         self.reward_scales = dict(reward_cfg["reward_scales"])
+        self.domain_randomization_cfg = env_cfg.get("domain_randomization", {})
+        self.domain_randomization_enabled = bool(self.domain_randomization_cfg.get("enabled", False))
 
         self.base_init_pos = torch.tensor(self.init_state_cfg["base_pos"], device=self.device, dtype=gs.tc_float)
         self.base_init_quat = torch.tensor(self.init_state_cfg["base_quat"], device=self.device, dtype=gs.tc_float)

@@ -49,7 +49,7 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
         )
     lidar_shape = (num_envs, 3200)
     required_obs_shapes = {
-        ("agents", "observation", "state"): (num_envs, 12),
+        ("agents", "observation", "state"): (num_envs, 14),
         ("agents", "observation", "lidar"): lidar_shape,
         ("agents", "observation", "dynamic_obstacle"): (num_envs, 1, int(env.num_dynamic_obstacles), 10),
     }
@@ -68,6 +68,19 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
         "[preflight] "
         f"num_envs={num_envs}, num_steps_per_env={num_steps_per_env}, "
         f"num_mini_batches={num_minibatches}, strict_finite_monitor={strict_finite_monitor}"
+    )
+    physical_steps_per_update = num_steps_per_env * int(getattr(env, "hold_steps", 1))
+    print(
+        "[preflight] rollout="
+        f"policy_steps_per_update={num_steps_per_env}, "
+        f"hold_steps={getattr(env, 'hold_steps', 1)}, "
+        f"physical_steps_per_update={physical_steps_per_update}"
+    )
+    print(
+        "[preflight] control_timing="
+        f"dt={env.dt}, policy_dt={getattr(env, 'policy_dt', env.dt)}, "
+        f"control_hz={getattr(env, 'control_hz', 0.0)}, "
+        f"effective_control_hz={getattr(env, 'effective_control_hz', 1.0 / env.dt)}"
     )
     print(
         "[preflight] lidar_representation="

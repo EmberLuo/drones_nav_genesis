@@ -43,7 +43,7 @@ class ObsSpec:
         return TensorDict(
             {
                 ("agents", "observation", "state"): torch.zeros(
-                    self.num_envs, 12, dtype=torch.float32, device=target_device
+                    self.num_envs, 14, dtype=torch.float32, device=target_device
                 ),
                 ("agents", "observation", "lidar"): lidar_zeros,
                 ("agents", "observation", "dynamic_obstacle"): torch.zeros(
@@ -81,14 +81,13 @@ class ActionSpec:
 
 
 class ObservationMixin:
-    def _build_state_obs_12(self) -> torch.Tensor:
-        """12-D proprioceptive state matching the paper's observation space.
+    def _build_state_obs_14(self) -> torch.Tensor:
+        """14-D proprioceptive state matching the paper's observation space.
 
-        Components (total 12):
+        Components (total 14):
           goal_dir_xy (2): normalised XY direction to goal
           vel_body    (3): ego-centric velocity in body frame, scaled
-          roll_rad    (1): roll angle in radians
-          pitch_rad   (1): pitch angle in radians
+          quat        (4): body attitude quaternion
           z_norm      (1): height normalised by state_z_norm
           last_act    (4): last taken action (throttle + bodyrates), in [-1,1]
         """
@@ -103,9 +102,8 @@ class ObservationMixin:
         vel_body = torch.bmm(rotmat_t, self.base_lin_vel.unsqueeze(-1)).squeeze(-1)  # [N, 3]
         vel_body_scaled = vel_body * self.state_vel_scale              # [N, 3]
 
-        # 3. Roll and pitch in radians (2D); base_euler is in degrees
-        roll_rad  = self.base_euler[:, 0:1] / 180.0 * 3.14159         # [N, 1]
-        pitch_rad = self.base_euler[:, 1:2] / 180.0 * 3.14159         # [N, 1]
+        # 3. Body attitude quaternion (4D)
+        quat = self.base_quat                                           # [N, 4]
 
         # 4. Normalised height (1D)
         z_norm = self.base_pos[:, 2:3] / self.state_z_norm            # [N, 1]
@@ -114,9 +112,9 @@ class ObservationMixin:
         last_act = self.last_actions                                   # [N, 4]
 
         state_obs = torch.cat(
-            [goal_dir_xy, vel_body_scaled, roll_rad, pitch_rad, z_norm, last_act],
+            [goal_dir_xy, vel_body_scaled, quat, z_norm, last_act],
             dim=1,
-        )  # [N, 12]
+        )  # [N, 14]
         return state_obs
 
     def _build_dynobs_obs(self) -> torch.Tensor:
@@ -166,7 +164,7 @@ class ObservationMixin:
             lidar_obs = self._get_lidar_sector_features()
         else:
             lidar_obs = self._get_lidar_distances()
-        state_obs = self._build_state_obs_12()
+        state_obs = self._build_state_obs_14()
         dyn_obs = self._build_dynobs_obs()
 
         return TensorDict(
@@ -184,7 +182,7 @@ class ObservationMixin:
         else:
             lidar_shape = (n_envs, 1, self.lidar_hbeams, self.lidar_vbeams)
         required_keys = {
-            ("next", "agents", "observation", "state"): (n_envs, 12),
+            ("next", "agents", "observation", "state"): (n_envs, 14),
             ("next", "agents", "observation", "lidar"): lidar_shape,
             ("next", "agents", "observation", "dynamic_obstacle"): (n_envs, 1, self.num_dynamic_obstacles, 10),
             ("next", "agents", "reward"): (n_envs, 1),

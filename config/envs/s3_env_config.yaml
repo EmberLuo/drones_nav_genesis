@@ -1,6 +1,6 @@
 env_cfg:
   sim:
-    dt: 0.004
+    dt: 0.001
     substeps: 4
     constraint_solver: newton
     enable_collision: false
@@ -33,6 +33,8 @@ env_cfg:
     max_roll_rate: 15.0
     max_pitch_rate: 15.0
     max_yaw_rate: 5.0
+    control_hz: 50.0
+    hold_steps: 20
     simulate_action_latency: true
     twr_max: 3.5
     rpm_scale: 14468.429183500699
@@ -145,15 +147,20 @@ env_cfg:
     reward_scales:
       target: 10.0
       smooth: -0.1
-      safety_static: 1.0
-      safety_dynamic: 1.0
+      safety: 1.0
       vel: 1.0
       height_penalty: -8.0
       yaw: 0.01
       crash: -10.0
-      upright: 3.0
-      base: 1.0
       thrust: -0.1
+
+  domain_randomization:
+    enabled: false
+    action:
+      thrust_scale: [1.0, 1.0]
+      bodyrate_scale: [1.0, 1.0]
+    dynamics:
+      drag_scale: [1.0, 1.0]
 
   command:
     num_commands: 3
