@@ -1,6 +1,6 @@
 # Environment Adapters
 
-`navrl_rl` keeps PPO environment-agnostic. Simulator/framework details are isolated in adapters.
+`point_rl` keeps PPO environment-agnostic. Simulator/framework details are isolated in adapters.
 
 ## Hard data contract (`isaac-training` aligned)
 
@@ -23,7 +23,7 @@ Missing keys raise `RuntimeError` immediately.
 Use this for `torchrl`-compatible environments (including Isaac/OmniDrones transformed environments).
 
 ```python
-from navrl_rl.adapters import TorchRLEnvAdapter
+from point_rl.adapters import TorchRLEnvAdapter
 
 adapter = TorchRLEnvAdapter(env)
 ```

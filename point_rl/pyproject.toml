@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "navrl-rl"
+name = "point-rl"
 version = "0.1.0"
-description = "NavRL PPO library packaged"
+description = "PointRL PPO library packaged"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -13,6 +13,6 @@ dependencies = [
   "einops>=0.6",
 ]
 
-[tool.setuptools]
-packages = ["navrl_rl"]
-
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["point_rl*"]

@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 from tensordict import TensorDict
 from envs.hover_env import HoverEnv
-from navrl_rl.navrl_rl.adapters import TorchRLEnvAdapter
+from point_rl.adapters import TorchRLEnvAdapter
 
 import genesis as gs
 from utils.rl_builder import build_policy_and_runner
@@ -69,7 +69,7 @@ def get_deterministic_action(policy, obs_td):
 
 
 def build_action_td(action: torch.Tensor, num_envs: int, device: str = "cuda:0") -> TensorDict:
-    """构建 navrl_rl 格式的 action TensorDict。
+    """构建 point_rl 格式的 action TensorDict。
 
     Args:
         action: 动作张量，shape [1, 4] 或 [4]
@@ -108,7 +108,7 @@ def main():
     env_cfg["scene"]["max_visualize_fps"] = 60
     env_cfg["scene"]["rendered_envs"] = 1
 
-    # 创建 HoverEnv（navrl_rl TensorDict-native）
+    # 创建 HoverEnv（point_rl TensorDict-native）
     env = HoverEnv(
         num_envs=1,
         env_cfg=env_cfg,

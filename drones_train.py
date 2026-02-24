@@ -6,8 +6,8 @@ from pathlib import Path
 
 import torch
 from envs.hover_env import HoverEnv
-from navrl_rl.navrl_rl import PPO
-from navrl_rl.navrl_rl.adapters import TorchRLEnvAdapter
+from point_rl import PPO
+from point_rl.adapters import TorchRLEnvAdapter
 
 import genesis as gs
 from datetime import datetime
@@ -140,7 +140,7 @@ def main():
     if args.vis:
         env_cfg["scene"]["show_target"] = True
 
-    # 创建 HoverEnv（navrl_rl TensorDict-native）
+    # 创建 HoverEnv（point_rl TensorDict-native）
     env = HoverEnv(
         num_envs=args.num_envs,
         env_cfg=env_cfg,

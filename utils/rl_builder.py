@@ -1,4 +1,4 @@
-from navrl_rl.navrl_rl import (
+from point_rl import (
     PPO,
     PPOConfig,
     RunnerConfig,

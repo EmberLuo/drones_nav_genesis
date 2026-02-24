@@ -31,27 +31,27 @@ cd LidarSensor
 pip install -e .
 ```
 
-### 4. Install navrl_rl
+### 4. Install point_rl
 
-navrl_rl is a TensorDict/TorchRL-based PPO implementation for reinforcement learning training.
+point_rl is a TensorDict/TorchRL-based PPO implementation for reinforcement learning training.
 
 #### Option A: One-click Install (Recommended)
 
 ```bash
-bash navrl_rl/scripts/install_navrl_rl.sh
+bash point_rl/scripts/install_point_rl.sh
 ```
 
 #### Option B: Manual Install
 
 ```bash
 # 1. Build and install tensordict C++ extension
-pip install --no-deps --force-reinstall navrl_rl/vendor/tensordict
+pip install --no-deps --force-reinstall point_rl/vendor/tensordict
 
 # 2. Build and install torchrl C++ extension
-pip install --no-deps --force-reinstall navrl_rl/vendor/rl
+pip install --no-deps --force-reinstall point_rl/vendor/rl
 
-# 3. Install navrl_rl itself
-pip install -e navrl_rl
+# 3. Install point_rl itself
+pip install -e point_rl
 ```
 
 ### 5. Verify Installation
@@ -61,7 +61,7 @@ pip install -e navrl_rl
 python -c "import tensordict, torchrl; import tensordict._tensordict; import torchrl._torchrl; print('OK')"
 
 # Run minimal training example
-python -m navrl_rl.examples.train_minimal
+python -m point_rl.examples.train_minimal
 ```
 
 ## Project Structure
@@ -71,8 +71,8 @@ drones_nav_genesis/
 ├── drones_train.py      # Main training script
 ├── drones_eval.py       # Evaluation script
 ├── envs/                # Environment definitions
-├── navrl_rl/            # RL training library
-│   ├── navrl_rl/        # Core library
+├── point_rl/            # RL training library
+│   ├── point_rl/        # Core library
 │   ├── examples/        # Usage examples
 │   └── scripts/        # Installation scripts
 ├── LidarSensor/         # LiDAR sensor implementation

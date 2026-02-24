@@ -38,7 +38,7 @@ class LidarMixin:
     def _ensure_lidar_available(self):
         if not LIDAR_AVAILABLE:
             raise RuntimeError(
-                "Lidar dependencies (warp, LidarSensor) are required for navrl_rl training. "
+                "Lidar dependencies (warp, LidarSensor) are required for point_rl training. "
                 "Please install warp and LidarSensor package.\n"
                 "Install with: pip install warp LidarSensor"
             )
@@ -426,7 +426,7 @@ class LidarMixin:
         if self.lidar_sensor is None:
             raise RuntimeError(
                 "Lidar sensor is required but not initialized. "
-                "navrl_rl training requires strict real lidar data."
+                "point_rl training requires strict real lidar data."
             )
 
         if not self._has_lidar_scan_cache():

@@ -2,16 +2,12 @@ import torch
 from tensordict.tensordict import TensorDict
 from torchrl.data import CompositeSpec, UnboundedContinuousTensorSpec
 
-try:
-    from navrl_rl import OnPolicyRunner, PPO, PPOConfig, RunnerConfig
-    from navrl_rl.adapters import TorchRLEnvAdapter
-except ImportError:
-    from navrl_rl.navrl_rl import OnPolicyRunner, PPO, PPOConfig, RunnerConfig
-    from navrl_rl.navrl_rl.adapters import TorchRLEnvAdapter
+from point_rl import OnPolicyRunner, PPO, PPOConfig, RunnerConfig
+from point_rl.adapters import TorchRLEnvAdapter
 
 
 class DummyEnv:
-    """Minimal TensorDict-native environment for navrl_rl smoke testing."""
+    """Minimal TensorDict-native environment for point_rl smoke testing."""
 
     def __init__(self, num_envs=2, device="cpu"):
         self.num_envs = int(num_envs)

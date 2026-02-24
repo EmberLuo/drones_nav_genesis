@@ -1,6 +1,6 @@
-# navrl_rl
+# point_rl
 
-`navrl_rl` packages NavRL's PPO implementation into an environment-agnostic.
+`point_rl` packages NavRL's PPO implementation into an environment-agnostic.
 
 ## Features
 
@@ -18,8 +18,8 @@ From the repository root:
 ```bash
 cd <repo-root>
 
-# recommended: one-click build+install (vendor tensordict -> vendor torchrl -> navrl_rl)
-bash navrl_rl/scripts/install_navrl_rl.sh
+# recommended: one-click build+install (vendor tensordict -> vendor torchrl -> point_rl)
+bash point_rl/scripts/install_point_rl.sh
 ```
 
 Manual install (same recommended order):
@@ -28,33 +28,33 @@ Manual install (same recommended order):
 cd <repo-root>
 
 # 1) build and install tensordict C++ extension
-pip install --no-deps --force-reinstall navrl_rl/vendor/tensordict
+pip install --no-deps --force-reinstall point_rl/vendor/tensordict
 
 # 2) build and install torchrl C++ extension
-pip install --no-deps --force-reinstall navrl_rl/vendor/rl
+pip install --no-deps --force-reinstall point_rl/vendor/rl
 
-# 3) install navrl_rl itself
-pip install -e navrl_rl
+# 3) install point_rl itself
+pip install -e point_rl
 ```
 
 Minimal validation:
 
 ```bash
 python -c "import tensordict, torchrl; import tensordict._tensordict; import torchrl._torchrl; print('OK')"
-python -m navrl_rl.examples.train_minimal
+python -m point_rl.examples.train_minimal
 ```
 
 ## Minimal usage
 
 ```python
-from navrl_rl import PPO, PPOConfig, OnPolicyRunner, RunnerConfig
+from point_rl import PPO, PPOConfig, OnPolicyRunner, RunnerConfig
 ```
 
 See `examples/train_minimal.py` for a fully runnable example without simulator dependencies.
 
 ## Public API
 
-- `navrl_rl.PPO`
-- `navrl_rl.OnPolicyRunner`
-- `navrl_rl.PPOConfig`
-- `navrl_rl.RunnerConfig`
+- `point_rl.PPO`
+- `point_rl.OnPolicyRunner`
+- `point_rl.PPOConfig`
+- `point_rl.RunnerConfig`

@@ -30,105 +30,154 @@ class HoverEnv(
 ):
     def __init__(
         self,
-        num_envs,
-        env_cfg,
-        obs_cfg,
-        reward_cfg,
-        command_cfg,
-        show_viewer=False,
-        device="cuda",
+        num_envs,  # 环境数量
+        env_cfg,  # 环境配置
+        obs_cfg,  # 观测配置
+        reward_cfg,  # 奖励配置
+        command_cfg,  # 指令配置
+        show_viewer=False,  # 是否显示可视化界面
+        device="cuda",  # 计算设备
     ):
+        # 初始化设备和设备类型
         self.device = torch.device(device)
         self.wp_device = str(self.device)
 
+        # 存储基本配置参数
         self.num_envs = int(num_envs)
         self.env_cfg = env_cfg
         self.obs_cfg = obs_cfg
         self.reward_cfg = reward_cfg
         self.command_cfg = command_cfg
 
-        self.sim_cfg = env_cfg["sim"]
-        self.episode_cfg = env_cfg["episode"]
-        self.action_cfg = env_cfg["action"]
-        self.scene_cfg = env_cfg["scene"]
-        self.termination_cfg = env_cfg["termination"]
-        self.init_state_cfg = env_cfg["init_state"]
-        self.obstacle_cfg = env_cfg["obstacles"]
-        self.static_obs_cfg = self.obstacle_cfg["static"]
-        self.dynamic_obs_cfg = self.obstacle_cfg["dynamic"]
-        self.lidar_cfg = env_cfg["lidar"]
+        # 解析环境配置中的各个子配置
+        self.sim_cfg = env_cfg["sim"]  # 仿真配置
+        self.episode_cfg = env_cfg["episode"]  # 剧集配置
+        self.action_cfg = env_cfg["action"]  # 动作配置
+        self.scene_cfg = env_cfg["scene"]  # 场景配置
+        self.termination_cfg = env_cfg["termination"]  # 终止条件配置
+        self.init_state_cfg = env_cfg["init_state"]  # 初始状态配置
+        self.obstacle_cfg = env_cfg["obstacles"]  # 障碍物配置
+        self.static_obs_cfg = self.obstacle_cfg["static"]  # 静态障碍物配置
+        self.dynamic_obs_cfg = self.obstacle_cfg["dynamic"]  # 动态障碍物配置
+        self.lidar_cfg = env_cfg["lidar"]  # 激光雷达配置
 
+        # 解析观测配置中的目标采样和归一化参数
         self.goal_sample_cfg = obs_cfg.get("goal_sampling", {})
         self.obs_norm_cfg = obs_cfg.get("normalization", {})
 
+        # 设置状态和障碍物的归一化参数
         self.state_xy_norm = float(self.obs_norm_cfg.get("state_xy_norm", 3.0))
         self.state_z_norm = float(self.obs_norm_cfg.get("state_z_norm", 2.0))
         self.state_vel_scale = float(self.obs_norm_cfg.get("state_vel_scale", 0.1))
         self.dyn_obs_xy_norm = float(self.obs_norm_cfg.get("dyn_obs_xy_norm", 3.0))
         self.dyn_obs_vel_scale = float(self.obs_norm_cfg.get("dyn_obs_vel_scale", 0.1))
-        self.dyn_obs_max_count = int(obs_cfg.get("dynamic_obstacle", {}).get("max_count", 8))
+        self.dyn_obs_max_count = int(
+            obs_cfg.get("dynamic_obstacle", {}).get("max_count", 8)
+        )
 
+        # 设置动作和指令的维度
         self.num_actions = int(self.action_cfg["num_actions"])
         self.num_commands = int(self.command_cfg["num_commands"])
 
-        self.dt = float(self.sim_cfg["dt"])
-        self.control_hz = float(self.action_cfg.get("control_hz", 50.0))
-        self.hold_steps = max(1, int(self.action_cfg.get("hold_steps", 20)))
-        self.policy_dt = self.hold_steps * self.dt
-        self.effective_control_hz = 1.0 / self.policy_dt
+        # 设置控制参数
+        self.dt = float(self.sim_cfg["dt"])  # 时间步长
+        self.control_hz = float(self.action_cfg.get("control_hz", 50.0))  # 控制频率
+        self.hold_steps = max(1, int(self.action_cfg.get("hold_steps", 20)))  # 保持步数
+        self.policy_dt = self.hold_steps * self.dt  # 策略时间步长
+        self.effective_control_hz = 1.0 / self.policy_dt  # 有效控制频率
+        # 检查控制时序一致性
         target_policy_dt = 1.0 / self.control_hz
         if abs(self.policy_dt - target_policy_dt) > 1e-8:
             raise ValueError(
                 "Inconsistent control timing: hold_steps * dt must equal 1 / control_hz. "
                 f"got hold_steps={self.hold_steps}, dt={self.dt}, control_hz={self.control_hz}."
             )
-        self.max_episode_length = math.ceil(float(self.episode_cfg["length_s"]) / self.dt)
+        # 设置最大剧集长度
+        self.max_episode_length = math.ceil(
+            float(self.episode_cfg["length_s"]) / self.dt
+        )
         self.global_step_counter = 0
 
+        # 设置奖励缩放因子
         self.reward_scales = dict(reward_cfg["reward_scales"])
 
-        self.base_init_pos = torch.tensor(self.init_state_cfg["base_pos"], device=self.device, dtype=gs.tc_float)
-        self.base_init_quat = torch.tensor(self.init_state_cfg["base_quat"], device=self.device, dtype=gs.tc_float)
+        # 初始化无人机的基础位置和姿态
+        self.base_init_pos = torch.tensor(
+            self.init_state_cfg["base_pos"], device=self.device, dtype=gs.tc_float
+        )
+        self.base_init_quat = torch.tensor(
+            self.init_state_cfg["base_quat"], device=self.device, dtype=gs.tc_float
+        )
         self.inv_base_init_quat = inv_quat(self.base_init_quat)
 
+        # 设置静态障碍物参数
         self.enable_static_obstacles = bool(self.static_obs_cfg.get("enable", True))
         self.num_static_obstacles = int(self.static_obs_cfg.get("num_obstacles", 10))
         self.obstacle_clear_radius = float(self.static_obs_cfg.get("clear_radius", 1.0))
         self.obstacle_clear_margin = float(self.static_obs_cfg.get("clear_margin", 0.2))
 
-        termination_xy = max(abs(float(self.termination_cfg["max_rel_x"])), abs(float(self.termination_cfg["max_rel_y"])))
-        default_xy_bound = max(termination_xy - 0.3, self.obstacle_clear_radius + self.obstacle_clear_margin + 0.5)
-        self.obstacle_x_range = self.static_obs_cfg.get("x_range", [-default_xy_bound, default_xy_bound])
-        self.obstacle_y_range = self.static_obs_cfg.get("y_range", [-default_xy_bound, default_xy_bound])
+        # 计算终止条件和障碍物范围
+        termination_xy = max(
+            abs(float(self.termination_cfg["max_rel_x"])),
+            abs(float(self.termination_cfg["max_rel_y"])),
+        )
+        default_xy_bound = max(
+            termination_xy - 0.3,
+            self.obstacle_clear_radius + self.obstacle_clear_margin + 0.5,
+        )
+        self.obstacle_x_range = self.static_obs_cfg.get(
+            "x_range", [-default_xy_bound, default_xy_bound]
+        )
+        self.obstacle_y_range = self.static_obs_cfg.get(
+            "y_range", [-default_xy_bound, default_xy_bound]
+        )
 
-        self.obstacle_size_min = np.array(self.static_obs_cfg.get("size_min", [0.2, 0.2, 0.4]), dtype=np.float32)
-        self.obstacle_size_max = np.array(self.static_obs_cfg.get("size_max", [0.8, 0.8, 1.8]), dtype=np.float32)
+        # 设置障碍物大小范围
+        self.obstacle_size_min = np.array(
+            self.static_obs_cfg.get("size_min", [0.2, 0.2, 0.4]), dtype=np.float32
+        )
+        self.obstacle_size_max = np.array(
+            self.static_obs_cfg.get("size_max", [0.8, 0.8, 1.8]), dtype=np.float32
+        )
 
+        # 计算激光雷达地面范围
         obstacle_xy_extent = max(
             abs(float(self.obstacle_x_range[0])),
             abs(float(self.obstacle_x_range[1])),
             abs(float(self.obstacle_y_range[0])),
             abs(float(self.obstacle_y_range[1])),
         )
-        self.lidar_ground_half_extent = float(self.lidar_cfg.get("ground_half_extent", max(termination_xy, obstacle_xy_extent)))
+        self.lidar_ground_half_extent = float(
+            self.lidar_cfg.get(
+                "ground_half_extent", max(termination_xy, obstacle_xy_extent)
+            )
+        )
 
+        # 初始化静态障碍物实体和位置
         self.static_obs_entities = []
         self.obstacle_sizes = torch.zeros((0, 3), device=self.device, dtype=gs.tc_float)
-        self._obstacle_positions_env = torch.zeros((0, self.num_envs, 3), device=self.device, dtype=gs.tc_float)
+        self._obstacle_positions_env = torch.zeros(
+            (0, self.num_envs, 3), device=self.device, dtype=gs.tc_float
+        )
 
+        # 设置约束求解器
         solver_name = str(self.sim_cfg.get("constraint_solver", "newton")).lower()
         if solver_name == "newton":
             solver = gs.constraint_solver.Newton
         else:
             raise ValueError(f"Unsupported constraint solver: {solver_name}")
 
+        # 配置可视化参数
         viewer_cfg = self.scene_cfg.get("viewer", {})
         cam_cfg = self.scene_cfg.get("camera", {})
         requested_rendered_envs = int(self.scene_cfg.get("rendered_envs", 1))
         rendered_envs = max(1, min(self.num_envs, requested_rendered_envs))
 
+        # 创建场景
         self.scene = gs.Scene(
-            sim_options=gs.options.SimOptions(dt=self.dt, substeps=int(self.sim_cfg.get("substeps", 2))),
+            sim_options=gs.options.SimOptions(
+                dt=self.dt, substeps=int(self.sim_cfg.get("substeps", 2))
+            ),
             viewer_options=gs.options.ViewerOptions(
                 max_FPS=int(self.scene_cfg.get("max_visualize_fps", 60)),
                 camera_pos=tuple(viewer_cfg.get("camera_pos", [0.0, 7.0, 3.0])),
@@ -137,7 +186,9 @@ class HoverEnv(
             ),
             vis_options=gs.options.VisOptions(
                 rendered_envs_idx=list(range(rendered_envs)),
-                background_color=tuple(self.scene_cfg.get("background_color", [0.9, 0.9, 0.9])),
+                background_color=tuple(
+                    self.scene_cfg.get("background_color", [0.9, 0.9, 0.9])
+                ),
             ),
             rigid_options=gs.options.RigidOptions(
                 dt=self.dt,
@@ -148,26 +199,36 @@ class HoverEnv(
             show_viewer=show_viewer,
         )
 
+        # 添加地面平面
         self.scene.add_entity(
             morph=gs.morphs.Plane(),
             surface=gs.surfaces.Default(
-                diffuse_texture=gs.textures.ColorTexture(color=tuple(self.scene_cfg.get("plane_color", [0.7, 0.7, 0.7]))),
+                diffuse_texture=gs.textures.ColorTexture(
+                    color=tuple(self.scene_cfg.get("plane_color", [0.7, 0.7, 0.7]))
+                ),
             ),
         )
 
+        # 设置共享地图策略并添加静态障碍物
         self._setup_shared_map_strategy()
         self._add_static_obstacles()
 
+        # 可选地添加目标点可视化
         if bool(self.scene_cfg.get("show_target", False)):
             self.target = self.scene.add_entity(
-                morph=gs.morphs.Mesh(file="meshes/sphere.obj", scale=0.07, fixed=False, collision=False),
+                morph=gs.morphs.Mesh(
+                    file="meshes/sphere.obj", scale=0.07, fixed=False, collision=False
+                ),
                 surface=gs.surfaces.Rough(
-                    diffuse_texture=gs.textures.ColorTexture(color=tuple(self.scene_cfg.get("target_color", [0.3, 0.3, 0.9]))),
+                    diffuse_texture=gs.textures.ColorTexture(
+                        color=tuple(self.scene_cfg.get("target_color", [0.3, 0.3, 0.9]))
+                    ),
                 ),
             )
         else:
             self.target = None
 
+        # 可选地添加相机
         if bool(self.scene_cfg.get("show_camera", False)):
             self.cam = self.scene.add_camera(
                 res=tuple(cam_cfg.get("res", [1920, 1080])),
@@ -179,19 +240,29 @@ class HoverEnv(
         else:
             self.cam = None
 
+        # 添加无人机实体
         self.drone = self.scene.add_entity(
             morph=gs.morphs.Drone(file="assets/drone_ex1/drone_ex1.urdf"),
             surface=gs.surfaces.Rough(
-                diffuse_texture=gs.textures.ColorTexture(color=tuple(self.scene_cfg.get("drone_color", [1.0, 0.2, 0.2]))),
+                diffuse_texture=gs.textures.ColorTexture(
+                    color=tuple(self.scene_cfg.get("drone_color", [1.0, 0.2, 0.2]))
+                ),
             ),
         )
 
+        # 设置动态障碍物
         self._setup_dynamic_obstacles()
 
+        # 构建场景
         self.scene.build(n_envs=self.num_envs)
         self._all_env_ids = list(range(self.num_envs))
-        self._all_env_ids_tensor = torch.arange(self.num_envs, device=self.device, dtype=gs.tc_int)
-        self._reset_static_obstacles(torch.arange(self.num_envs, device=self.device, dtype=gs.tc_int))
+        self._all_env_ids_tensor = torch.arange(
+            self.num_envs, device=self.device, dtype=gs.tc_int
+        )
+        self._reset_static_obstacles(
+            torch.arange(self.num_envs, device=self.device, dtype=gs.tc_int)
+        )
+        # 设置PID控制器
         pid_cfg = self.action_cfg["pid"]
         self.quad_mixer = mixer.QuadXMixer(
             roll_p=pid_cfg["roll"]["p"],
@@ -206,44 +277,84 @@ class HoverEnv(
             num_envs=self.num_envs,
             device=self.device,
         )
+        # 设置电机RPM因子
         self.motor_rpm_factor = (
             math.sqrt(float(self.action_cfg["twr_max"]))
             * float(self.action_cfg.get("rpm_scale", 14468.429183500699))
             * float(self.action_cfg.get("rpm_gain", 4.71))
         )
 
+        # 初始化奖励函数和剧集总和
         self.reward_functions, self.episode_sums = {}, {}
         for name in self.reward_scales:
             self.reward_scales[name] *= self.dt
             self.reward_functions[name] = getattr(self, "_reward_" + name)
-            self.episode_sums[name] = torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_float)
+            self.episode_sums[name] = torch.zeros(
+                (self.num_envs,), device=self.device, dtype=gs.tc_float
+            )
 
-        self.rew_buf = torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_float)
-        self.episode_length_buf = torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_int)
-        self.commands = torch.zeros((self.num_envs, self.num_commands), device=self.device, dtype=gs.tc_float)
-        self.next_commands = torch.zeros((self.num_envs, self.num_commands), device=self.device, dtype=gs.tc_float)
+        # 初始化各种缓冲区
+        self.rew_buf = torch.zeros(
+            (self.num_envs,), device=self.device, dtype=gs.tc_float
+        )
+        self.episode_length_buf = torch.zeros(
+            (self.num_envs,), device=self.device, dtype=gs.tc_int
+        )
+        self.commands = torch.zeros(
+            (self.num_envs, self.num_commands), device=self.device, dtype=gs.tc_float
+        )
+        self.next_commands = torch.zeros(
+            (self.num_envs, self.num_commands), device=self.device, dtype=gs.tc_float
+        )
 
-        self.actions = torch.zeros((self.num_envs, self.num_actions), device=self.device, dtype=gs.tc_float)
+        # 初始化动作相关变量
+        self.actions = torch.zeros(
+            (self.num_envs, self.num_actions), device=self.device, dtype=gs.tc_float
+        )
         self.last_actions = torch.zeros_like(self.actions)
 
-        self.base_pos = torch.zeros((self.num_envs, 3), device=self.device, dtype=gs.tc_float)
-        self.base_quat = torch.zeros((self.num_envs, 4), device=self.device, dtype=gs.tc_float)
-        self.base_lin_vel = torch.zeros((self.num_envs, 3), device=self.device, dtype=gs.tc_float)
-        self.base_ang_vel = torch.zeros((self.num_envs, 3), device=self.device, dtype=gs.tc_float)
+        # 初始化无人机状态变量
+        self.base_pos = torch.zeros(
+            (self.num_envs, 3), device=self.device, dtype=gs.tc_float
+        )
+        self.base_quat = torch.zeros(
+            (self.num_envs, 4), device=self.device, dtype=gs.tc_float
+        )
+        self.base_lin_vel = torch.zeros(
+            (self.num_envs, 3), device=self.device, dtype=gs.tc_float
+        )
+        self.base_ang_vel = torch.zeros(
+            (self.num_envs, 3), device=self.device, dtype=gs.tc_float
+        )
         self.last_base_pos = torch.zeros_like(self.base_pos)
-        self.episode_start_pos = self.base_init_pos.view(1, 3).repeat(self.num_envs, 1).clone()
+        self.episode_start_pos = (
+            self.base_init_pos.view(1, 3).repeat(self.num_envs, 1).clone()
+        )
 
-        self.rel_pos = torch.zeros((self.num_envs, 3), device=self.device, dtype=gs.tc_float)
+        # 初始化相对位置变量
+        self.rel_pos = torch.zeros(
+            (self.num_envs, 3), device=self.device, dtype=gs.tc_float
+        )
         self.next_rel_pos = torch.zeros_like(self.rel_pos)
         self.last_rel_pos = torch.zeros_like(self.rel_pos)
-        self.base_euler = torch.zeros((self.num_envs, 3), device=self.device, dtype=gs.tc_float)
+        self.base_euler = torch.zeros(
+            (self.num_envs, 3), device=self.device, dtype=gs.tc_float
+        )
 
+        # 初始化其他变量
         self.extras = {}
-        self.nonfinite_control_count = torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_float)
+        self.nonfinite_control_count = torch.zeros(
+            (self.num_envs,), device=self.device, dtype=gs.tc_float
+        )
         self.nonfinite_control_total = 0
-        self._nonfinite_control_mask = torch.zeros((self.num_envs,), device=self.device, dtype=torch.bool)
+        self._nonfinite_control_mask = torch.zeros(
+            (self.num_envs,), device=self.device, dtype=torch.bool
+        )
 
-        self.enable_lidar_vis = show_viewer and bool(self.lidar_cfg.get("visualize", True))
+        # 配置激光雷达可视化参数
+        self.enable_lidar_vis = show_viewer and bool(
+            self.lidar_cfg.get("visualize", True)
+        )
         self.lidar_vis_stride = max(1, int(self.lidar_cfg.get("vis_stride", 2)))
         self.lidar_max_points = int(self.lidar_cfg.get("max_points", 200))
         self.lidar_max_range = float(self.lidar_cfg.get("max_range", 30.0))
@@ -254,17 +365,28 @@ class HoverEnv(
             dtype=gs.tc_float,
         )
 
+        # 初始化激光雷达状态
         self._init_lidar_state()
 
+        # 配置激光雷达参数
         self.lidar_hbeams = int(self.lidar_cfg.get("horizontal_line_num", 36))
         self.lidar_vbeams = int(self.lidar_cfg.get("vertical_line_num", 4))
         self.lidar_range = float(self.lidar_cfg.get("range", 4.0))
-        self.lidar_update_frequency_hz = float(self.lidar_cfg.get("update_frequency_hz", 10.0))
-        self.lidar_vertical_fov_deg_min = float(self.lidar_cfg.get("vertical_fov_deg_min", -10.0))
-        self.lidar_vertical_fov_deg_max = float(self.lidar_cfg.get("vertical_fov_deg_max", 20.0))
+        self.lidar_update_frequency_hz = float(
+            self.lidar_cfg.get("update_frequency_hz", 10.0)
+        )
+        self.lidar_vertical_fov_deg_min = float(
+            self.lidar_cfg.get("vertical_fov_deg_min", -10.0)
+        )
+        self.lidar_vertical_fov_deg_max = float(
+            self.lidar_cfg.get("vertical_fov_deg_max", 20.0)
+        )
 
+        # 配置激光雷达表示参数
         lidar_rep_cfg = env_cfg.get("lidar_representation", {})
-        self.use_sector_representation = bool(lidar_rep_cfg.get("use_sector_representation", True))
+        self.use_sector_representation = bool(
+            lidar_rep_cfg.get("use_sector_representation", True)
+        )
         self.sector_az_bins = int(lidar_rep_cfg.get("sector_az_bins", 80))
         self.sector_el_bins = int(lidar_rep_cfg.get("sector_el_bins", 40))
         self.lidar_sector_dim = self.sector_az_bins * self.sector_el_bins
@@ -273,8 +395,11 @@ class HoverEnv(
         self.distance_cap_m = float(lidar_rep_cfg.get("distance_cap_m", 10.0))
         self.unknown_base = float(lidar_rep_cfg.get("unknown_base", 20.0))
         self.no_hit_threshold = float(lidar_rep_cfg.get("no_hit_threshold", 999.0))
-        self.history_sample_interval = max(1, int(round((1.0 / self.history_hz) / self.dt)))
+        self.history_sample_interval = max(
+            1, int(round((1.0 / self.history_hz) / self.dt))
+        )
         self.lidar_num_rays = max(1, self.lidar_hbeams * self.lidar_vbeams)
+        # 初始化激光雷达历史变量
         self._lidar_hist_ranges = None
         self._lidar_hist_sensor_pos = None
         self._lidar_hist_sensor_quat = None
@@ -285,11 +410,14 @@ class HoverEnv(
         self._lidar_hist_ray_ref = None
         self._lidar_hist_ray_head = None
 
+        # 设置激光雷达传感器
         self._setup_lidar_sensor()
         self._initialize_lidar_runtime_buffers()
 
+        # 获取动态障碍物数量
         self.num_dynamic_obstacles = getattr(self, "num_dynamic_obstacles", 0)
 
+        # 设置观测和动作规格
         if self.use_sector_representation:
             self.observation_spec = ObsSpec(
                 num_envs=self.num_envs,
@@ -305,63 +433,95 @@ class HoverEnv(
                 dyn_obs_max_count=self.dyn_obs_max_count,
                 device=str(self.device),
             )
-        self.action_spec = ActionSpec(num_envs=self.num_envs, action_dim=self.num_actions)
+        self.action_spec = ActionSpec(
+            num_envs=self.num_envs, action_dim=self.num_actions
+        )
 
     def step(self, action_td: TensorDict) -> TensorDict:
         return self._step_pipeline(action_td)
 
     def reset_idx(self, envs_idx):
+        # 如果传入的环境索引列表为空，则直接返回
         if len(envs_idx) == 0:
             return
 
+        # 采样在障碍物区域外的重生位置
         respawn_pos = self._sample_respawn_outside_obstacle_region(envs_idx)
+        # 更新多个位置相关状态：当前位置、上一个位置和回合开始位置
         self.base_pos[envs_idx] = respawn_pos
         self.last_base_pos[envs_idx] = respawn_pos
         self.episode_start_pos[envs_idx] = respawn_pos
+        # 更新四元数状态为初始四元数
         self.base_quat[envs_idx] = self.base_init_quat.reshape(1, -1)
 
-        self.drone.set_pos(self.base_pos[envs_idx], zero_velocity=True, envs_idx=envs_idx)
-        self.drone.set_quat(self.base_quat[envs_idx], zero_velocity=True, envs_idx=envs_idx)
+        # 设置无人机位置和姿态，并将速度置零
+        self.drone.set_pos(
+            self.base_pos[envs_idx], zero_velocity=True, envs_idx=envs_idx
+        )
+        self.drone.set_quat(
+            self.base_quat[envs_idx], zero_velocity=True, envs_idx=envs_idx
+        )
 
+        # 重置线速度和角速度为零
         self.base_lin_vel[envs_idx] = 0
         self.base_ang_vel[envs_idx] = 0
+        # 将所有自由度的速度置零
         self.drone.zero_all_dofs_velocity(envs_idx)
 
+        # 重置动作相关状态
         self.actions[envs_idx] = 0.0
         self.last_actions[envs_idx] = 0.0
         self.episode_length_buf[envs_idx] = 0
+        # 重置四轴混频器
         self.quad_mixer.reset(envs_idx)
 
+        # 处理回合奖励统计
         self.extras["episode"] = {}
         for key in self.episode_sums:
-            self.extras["episode"]["rew_" + key] = (
-                torch.mean(self.episode_sums[key][envs_idx]).item() / float(self.episode_cfg["length_s"])
-            )
+            # 计算并存储平均奖励，单位为每秒奖励值
+            self.extras["episode"]["rew_" + key] = torch.mean(
+                self.episode_sums[key][envs_idx]
+            ).item() / float(self.episode_cfg["length_s"])
+            # 将回合奖励总和重置为零
             self.episode_sums[key][envs_idx] = 0.0
-        self.extras["episode"]["nonfinite_control"] = torch.mean(self.nonfinite_control_count[envs_idx]).item()
+        # 处理非有限控制计数
+        self.extras["episode"]["nonfinite_control"] = torch.mean(
+            self.nonfinite_control_count[envs_idx]
+        ).item()
         self.nonfinite_control_count[envs_idx] = 0.0
 
+        # 重新采样命令
         self._resample_commands(envs_idx)
 
+        # 更新相对位置状态
         self.rel_pos = self.commands - self.base_pos
         self.next_rel_pos = self.next_commands - self.base_pos
         self.last_rel_pos = self.commands - self.last_base_pos
 
+        # 重置激光雷达扫描缓存
         self._invalidate_lidar_scan_cache()
+        # 重置激光雷达历史有效标志和头部索引
         self._lidar_hist_valid[envs_idx] = False
         self._lidar_hist_head[envs_idx] = 0
 
     def on_iteration_end(self):
+        # 检查是否需要在每次迭代结束时重置静态障碍物
         if bool(self.static_obs_cfg.get("reset_each_iteration", True)):
+            # 将共享障碍物位置设置为None
             self._shared_obstacle_positions = None
+            # 重置所有环境ID对应的静态障碍物
             self._reset_static_obstacles(self._all_env_ids_tensor)
 
+        # 检查是否需要在每次迭代结束时重置动态障碍物，并确保启用了动态障碍物
         if bool(self.dynamic_obs_cfg.get("reset_each_iteration", True)) and getattr(
             self, "enable_dynamic_obstacles", False
         ):
+            # 重置动态障碍物
             self._reset_dynamic_obstacles()
 
+        # 如果需要，重建激光雷达网格
         self._rebuild_lidar_mesh_if_needed(self._all_env_ids_tensor)
+        # 使激光雷达扫描缓存失效
         self._invalidate_lidar_scan_cache()
 
     def reset(self) -> TensorDict:

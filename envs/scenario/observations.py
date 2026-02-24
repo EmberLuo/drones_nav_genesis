@@ -4,7 +4,7 @@ from genesis.utils.geom import quat_to_R
 
 
 class ObsSpec:
-    """Observation spec with a `.zero()` API compatible with navrl_rl."""
+    """Observation spec with a `.zero()` API compatible with point_rl."""
 
     def __init__(
         self,
@@ -59,7 +59,7 @@ class ObsSpec:
 
 
 class ActionSpec:
-    """Action spec with minimal indexing API needed by navrl_rl."""
+    """Action spec with minimal indexing API needed by point_rl."""
 
     def __init__(self, num_envs: int, action_dim: int = 4):
         self.num_envs = num_envs
