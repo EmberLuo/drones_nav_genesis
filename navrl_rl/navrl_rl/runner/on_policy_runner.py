@@ -275,6 +275,8 @@ class OnPolicyRunner:
             "policy_state_dict": self.policy.state_dict(),
             "iteration": self._iter,
         }
+        if hasattr(self.policy, "arch_version"):
+            ckpt["arch_version"] = self.policy.arch_version
         # Backward-compatible optimizer checkpointing.
         if hasattr(self.policy, "feature_extractor_optim"):
             ckpt["feature_extractor_optim_state_dict"] = self.policy.feature_extractor_optim.state_dict()
@@ -289,6 +291,13 @@ class OnPolicyRunner:
 
     def load(self, path: str):
         ckpt = torch.load(path, map_location=self.cfg.device)
+        expected_arch = getattr(self.policy, "arch_version", None)
+        ckpt_arch = ckpt.get("arch_version", None)
+        if expected_arch is not None and ckpt_arch != expected_arch:
+            raise RuntimeError(
+                f"Checkpoint arch_version mismatch: expected {expected_arch}, got {ckpt_arch}. "
+                "Legacy checkpoints are not supported by the current network; retraining is required."
+            )
         self.policy.load_state_dict(ckpt["policy_state_dict"])
         if "feature_extractor_optim_state_dict" in ckpt and hasattr(self.policy, "feature_extractor_optim"):
             self.policy.feature_extractor_optim.load_state_dict(ckpt["feature_extractor_optim_state_dict"])

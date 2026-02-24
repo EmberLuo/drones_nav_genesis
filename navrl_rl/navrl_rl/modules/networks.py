@@ -2,8 +2,6 @@ import torch
 import torch.nn as nn
 from einops.layers.torch import Rearrange
 
-from ..utils.rl_ops import make_mlp
-
 
 class BetaActor(nn.Module):
     def __init__(self, action_dim: int) -> None:
@@ -19,23 +17,46 @@ class BetaActor(nn.Module):
         return alpha, beta
 
 
-def make_lidar_cnn() -> nn.Module:
+def make_lidar_vector_encoder() -> nn.Module:
+    # Exteroceptive lidar vector encoder: 3200 -> 128 -> 64 -> 64
     return nn.Sequential(
-        nn.LazyConv2d(out_channels=4, kernel_size=[5, 3], padding=[2, 1]),
+        nn.LazyLinear(128),
         nn.ELU(),
-        nn.LazyConv2d(out_channels=16, kernel_size=[5, 3], stride=[2, 1], padding=[2, 1]),
+        nn.LayerNorm(128),
+        nn.LazyLinear(64),
         nn.ELU(),
-        nn.LazyConv2d(out_channels=16, kernel_size=[5, 3], stride=[2, 2], padding=[2, 1]),
+        nn.LayerNorm(64),
+        nn.LazyLinear(64),
         nn.ELU(),
+        nn.LayerNorm(64),
+    )
+
+
+def make_dynamic_obstacle_vector_encoder() -> nn.Module:
+    return nn.Sequential(
         Rearrange("n c w h -> n (c w h)"),
         nn.LazyLinear(128),
+        nn.ELU(),
+        nn.LayerNorm(128),
+        nn.LazyLinear(64),
+        nn.ELU(),
+        nn.LayerNorm(64),
+    )
+
+
+def make_feature_fusion_mlp() -> nn.Module:
+    # Fusion trunk: input -> 128 -> 256 -> 256 -> 128
+    return nn.Sequential(
+        nn.LazyLinear(128),
+        nn.ELU(),
+        nn.LayerNorm(128),
+        nn.LazyLinear(256),
+        nn.ELU(),
+        nn.LayerNorm(256),
+        nn.LazyLinear(256),
+        nn.ELU(),
+        nn.LayerNorm(256),
+        nn.LazyLinear(128),
+        nn.ELU(),
         nn.LayerNorm(128),
     )
-
-
-def make_dynamic_obstacle_encoder() -> nn.Module:
-    return nn.Sequential(
-        Rearrange("n c w h -> n (c w h)"),
-        make_mlp([128, 64]),
-    )
-

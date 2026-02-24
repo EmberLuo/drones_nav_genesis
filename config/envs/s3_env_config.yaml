@@ -115,14 +115,17 @@ env_cfg:
     max_points: 200
     point_radius: 0.015
 
+  lidar_representation:
+    use_sector_representation: true
+    sector_az_bins: 80
+    sector_el_bins: 40
+    history_hz: 10.0
+    history_k: 5
+    distance_cap_m: 10.0
+    unknown_base: 20.0
+    no_hit_threshold: 999.0
+
   observation:
-    num_obs: 22
-    obs_scales:
-      rel_pos_xy: 0.3333333333333333
-      rel_pos_z: 1.0
-      lin_vel_xy: 0.1
-      lin_vel_z: 0.3
-      ang_vel_yaw: 0.3183098861837907
     normalization:
       state_xy_norm: 3.0
       state_z_norm: 2.0
@@ -136,8 +139,9 @@ env_cfg:
       dynamic_margin_scale: 0.8
 
   reward:
-    yaw_lambda: -10.0
     height_range: [0.2, 4.0]
+    esdf_k: 2.0
+    v_max: 3.0
     reward_scales:
       target: 10.0
       smooth: -0.1
@@ -146,10 +150,10 @@ env_cfg:
       vel: 1.0
       height_penalty: -8.0
       yaw: 0.01
-      angular: -0.0002
       crash: -10.0
       upright: 3.0
       base: 1.0
+      thrust: -0.1
 
   command:
     num_commands: 3

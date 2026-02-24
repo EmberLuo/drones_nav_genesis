@@ -1,8 +1,6 @@
 import torch
 
-
-def gs_rand_float(lower, upper, shape, device):
-    return (upper - lower) * torch.rand(size=shape, device=device) + lower
+from envs.scenario.utils import gs_rand_float  # noqa: F401 (re-exported for backward compat)
 
 
 class GoalRespawnMixin:
@@ -33,7 +31,7 @@ class GoalRespawnMixin:
         valid_mask = torch.zeros((n,), device=self.device, dtype=torch.bool)
 
         dyn_xy = None
-        if getattr(self, "enable_dynamic_obstacles", False) and getattr(self, "num_obstacles", 0) > 0:
+        if getattr(self, "enable_dynamic_obstacles", False) and getattr(self, "num_dynamic_obstacles", 0) > 0:
             dyn_xy = self.dyn_obs_state[:, :2]
 
         for _ in range(max_attempts):
@@ -149,8 +147,3 @@ class GoalRespawnMixin:
             .flatten()
         )
 
-    def get_observations(self):
-        return self.obs_buf
-
-    def get_privileged_observations(self):
-        return None

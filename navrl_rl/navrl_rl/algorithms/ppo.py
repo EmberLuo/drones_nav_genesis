@@ -8,11 +8,18 @@ from torchrl.modules import ProbabilisticActor
 
 from ..config import PPOConfig
 from ..modules.distributions import IndependentBeta
-from ..modules.networks import BetaActor, make_dynamic_obstacle_encoder, make_lidar_cnn
-from ..utils.rl_ops import GAE, ValueNorm, make_batch, make_mlp
+from ..modules.networks import (
+    BetaActor,
+    make_dynamic_obstacle_vector_encoder,
+    make_feature_fusion_mlp,
+    make_lidar_vector_encoder,
+)
+from ..utils.rl_ops import GAE, ValueNorm, make_batch
 
 
 class PPO(TensorDictModuleBase):
+    ARCH_VERSION = "lidar_vec_unshared_v1"
+
     REQUIRED_OBS_KEYS = (
         ("agents", "observation", "state"),
         ("agents", "observation", "lidar"),
@@ -44,23 +51,45 @@ class PPO(TensorDictModuleBase):
         super().__init__()
         self.cfg = cfg
         self.device = torch.device(device)
+        self.arch_version = self.ARCH_VERSION
 
-        feature_extractor_network = make_lidar_cnn().to(self.device)
-        dynamic_obstacle_network = make_dynamic_obstacle_encoder().to(self.device)
-
-        self.feature_extractor = TensorDictSequential(
-            TensorDictModule(feature_extractor_network, [("agents", "observation", "lidar")], ["_cnn_feature"]),
+        try:
+            dummy_input = observation_spec.zero(device=str(self.device))
+        except TypeError:
+            dummy_input = observation_spec.zero()
+        lidar_example = dummy_input.get(("agents", "observation", "lidar"))
+        if lidar_example.dim() != 2 or int(lidar_example.shape[-1]) != 3200:
+            raise RuntimeError(
+                "This network requires vectorized lidar with shape (N, 3200), "
+                f"but got shape={tuple(lidar_example.shape)}."
+            )
+        self.actor_backbone = TensorDictSequential(
+            TensorDictModule(make_lidar_vector_encoder(), [("agents", "observation", "lidar")], ["_actor_lidar_feature"]),
             TensorDictModule(
-                dynamic_obstacle_network,
+                make_dynamic_obstacle_vector_encoder(),
                 [("agents", "observation", "dynamic_obstacle")],
-                ["_dynamic_obstacle_feature"],
+                ["_actor_dynamic_obstacle_feature"],
             ),
             CatTensors(
-                ["_cnn_feature", ("agents", "observation", "state"), "_dynamic_obstacle_feature"],
-                "_feature",
+                ["_actor_lidar_feature", ("agents", "observation", "state"), "_actor_dynamic_obstacle_feature"],
+                "_actor_fusion_input",
                 del_keys=False,
             ),
-            TensorDictModule(make_mlp(self.cfg.mlp_hidden_dims), ["_feature"], ["_feature"]),
+            TensorDictModule(make_feature_fusion_mlp(), ["_actor_fusion_input"], ["_actor_feature"]),
+        ).to(self.device)
+        self.critic_backbone = TensorDictSequential(
+            TensorDictModule(make_lidar_vector_encoder(), [("agents", "observation", "lidar")], ["_critic_lidar_feature"]),
+            TensorDictModule(
+                make_dynamic_obstacle_vector_encoder(),
+                [("agents", "observation", "dynamic_obstacle")],
+                ["_critic_dynamic_obstacle_feature"],
+            ),
+            CatTensors(
+                ["_critic_lidar_feature", ("agents", "observation", "state"), "_critic_dynamic_obstacle_feature"],
+                "_critic_fusion_input",
+                del_keys=False,
+            ),
+            TensorDictModule(make_feature_fusion_mlp(), ["_critic_fusion_input"], ["_critic_feature"]),
         ).to(self.device)
 
         action_shape = None
@@ -82,25 +111,27 @@ class PPO(TensorDictModuleBase):
             raise ValueError(f"Unsupported action shape: {action_shape}")
 
         self.actor = ProbabilisticActor(
-            TensorDictModule(BetaActor(self.action_dim), ["_feature"], ["alpha", "beta"]),
+            TensorDictModule(BetaActor(self.action_dim), ["_actor_feature"], ["alpha", "beta"]),
             in_keys=["alpha", "beta"],
             out_keys=[("agents", "action_normalized")],
             distribution_class=IndependentBeta,
             return_log_prob=True,
         ).to(self.device)
 
-        self.critic = TensorDictModule(nn.LazyLinear(1), ["_feature"], ["state_value"]).to(self.device)
+        self.critic = TensorDictModule(nn.LazyLinear(1), ["_critic_feature"], ["state_value"]).to(self.device)
         self.value_norm = ValueNorm(1).to(self.device)
         self.gae = GAE(self.cfg.gamma, self.cfg.lam)
         self.critic_loss_fn = nn.HuberLoss(delta=10)
 
-        self.feature_extractor_optim = torch.optim.Adam(
-            self.feature_extractor.parameters(), lr=self.cfg.feature_extractor.learning_rate
+        self.actor_optim = torch.optim.Adam(
+            list(self.actor_backbone.parameters()) + list(self.actor.parameters()),
+            lr=self.cfg.actor.learning_rate,
         )
-        self.actor_optim = torch.optim.Adam(self.actor.parameters(), lr=self.cfg.actor.learning_rate)
-        self.critic_optim = torch.optim.Adam(self.critic.parameters(), lr=self.cfg.critic.learning_rate)
+        self.critic_optim = torch.optim.Adam(
+            list(self.critic_backbone.parameters()) + list(self.critic.parameters()),
+            lr=self.cfg.critic.learning_rate,
+        )
 
-        dummy_input = observation_spec.zero()
         self.__call__(dummy_input)
 
         def init_(module):
@@ -113,7 +144,8 @@ class PPO(TensorDictModuleBase):
 
     def __call__(self, tensordict):
         self._require_keys(tensordict, self.REQUIRED_OBS_KEYS, "PPO.__call__")
-        self.feature_extractor(tensordict)
+        self.actor_backbone(tensordict)
+        self.critic_backbone(tensordict)
         self.actor(tensordict)
         self.critic(tensordict)
 
@@ -132,7 +164,7 @@ class PPO(TensorDictModuleBase):
         self._require_keys(tensordict, self.REQUIRED_NEXT_KEYS, "PPO.train")
         next_tensordict = tensordict["next"]
         with torch.no_grad():
-            next_tensordict = torch.vmap(self.feature_extractor)(next_tensordict)
+            next_tensordict = torch.vmap(self.critic_backbone)(next_tensordict)
             next_values = self.critic(next_tensordict)["state_value"]
         rewards = tensordict["next", "agents", "reward"]
         dones = tensordict["next", "terminated"]
@@ -161,7 +193,8 @@ class PPO(TensorDictModuleBase):
         return {k: v.item() for k, v in infos.items()}
 
     def _update(self, tensordict):
-        self.feature_extractor(tensordict)
+        self.actor_backbone(tensordict)
+        self.critic_backbone(tensordict)
         action_dist = self.actor.get_dist(tensordict)
         actions = tensordict[("agents", "action_normalized")]
         actions = torch.nan_to_num(actions, nan=0.5, posinf=1.0, neginf=0.0)
@@ -207,21 +240,28 @@ class PPO(TensorDictModuleBase):
                 [],
             )
 
-        self.feature_extractor_optim.zero_grad()
         self.actor_optim.zero_grad()
         self.critic_optim.zero_grad()
         loss.backward()
 
-        feature_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.feature_extractor.parameters(), max_norm=self.cfg.max_grad_norm)
+        actor_backbone_grad_norm = nn.utils.clip_grad.clip_grad_norm_(
+            self.actor_backbone.parameters(), max_norm=self.cfg.max_grad_norm
+        )
+        critic_backbone_grad_norm = nn.utils.clip_grad.clip_grad_norm_(
+            self.critic_backbone.parameters(), max_norm=self.cfg.max_grad_norm
+        )
         actor_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.actor.parameters(), max_norm=self.cfg.max_grad_norm)
         critic_grad_norm = nn.utils.clip_grad.clip_grad_norm_(self.critic.parameters(), max_norm=self.cfg.max_grad_norm)
+        feature_grad_norm = 0.5 * (
+            torch.as_tensor(actor_backbone_grad_norm, device=self.device, dtype=torch.float32)
+            + torch.as_tensor(critic_backbone_grad_norm, device=self.device, dtype=torch.float32)
+        )
 
         grads_finite = all(
             torch.isfinite(g).all()
-            for g in [feature_grad_norm, actor_grad_norm, critic_grad_norm]
+            for g in [actor_backbone_grad_norm, critic_backbone_grad_norm, actor_grad_norm, critic_grad_norm]
         )
         if self.cfg.skip_nonfinite_update and (not grads_finite):
-            self.feature_extractor_optim.zero_grad()
             self.actor_optim.zero_grad()
             self.critic_optim.zero_grad()
             return TensorDict(
@@ -238,7 +278,6 @@ class PPO(TensorDictModuleBase):
                 [],
             )
 
-        self.feature_extractor_optim.step()
         self.actor_optim.step()
         self.critic_optim.step()
         explained_var = 1 - F.mse_loss(value, ret) / ret.var().clamp(min=1e-6)

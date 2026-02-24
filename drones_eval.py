@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 from tensordict import TensorDict
 from envs.hover_env import HoverEnv
-from navrl_rl.navrl_rl import PPO, PPOConfig, RunnerConfig, OnPolicyRunner, FeatureExtractorConfig, ActorConfig, CriticConfig
+from navrl_rl.navrl_rl import PPO, PPOConfig, RunnerConfig, OnPolicyRunner, ActorConfig, CriticConfig
 from navrl_rl.navrl_rl.adapters import TorchRLEnvAdapter
 
 import genesis as gs
@@ -135,10 +135,6 @@ def main():
 
     # 构建配置
     ppo_cfg = PPOConfig(
-        feature_extractor=FeatureExtractorConfig(
-            learning_rate=algo_cfg.get("learning_rate", 0.0003),
-            dyn_obs_num=env.dyn_obs_num,
-        ),
         actor=ActorConfig(
             learning_rate=algo_cfg.get("learning_rate", 0.0003),
             clip_ratio=algo_cfg.get("clip_param", 0.2),

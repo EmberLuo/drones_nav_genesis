@@ -68,14 +68,13 @@ class HoverEnv(
         self.dyn_obs_z_norm = float(self.obs_norm_cfg.get("dyn_obs_z_norm", 2.0))
         self.dyn_obs_vel_scale = float(self.obs_norm_cfg.get("dyn_obs_vel_scale", 0.1))
 
-        self.num_obs = int(obs_cfg["num_obs"])
-        self.num_privileged_obs = None
         self.num_actions = int(self.action_cfg["num_actions"])
         self.num_commands = int(self.command_cfg["num_commands"])
 
         self.simulate_action_latency = bool(self.action_cfg.get("simulate_action_latency", False))
         self.dt = float(self.sim_cfg["dt"])
         self.max_episode_length = math.ceil(float(self.episode_cfg["length_s"]) / self.dt)
+        self.global_step_counter = 0
 
         self.obs_scales = obs_cfg.get("obs_scales", {})
         self.reward_scales = dict(reward_cfg["reward_scales"])
@@ -84,8 +83,8 @@ class HoverEnv(
         self.base_init_quat = torch.tensor(self.init_state_cfg["base_quat"], device=self.device, dtype=gs.tc_float)
         self.inv_base_init_quat = inv_quat(self.base_init_quat)
 
-        self.enable_random_obstacles = bool(self.static_obs_cfg.get("enable", True))
-        self.num_random_obstacles = int(self.static_obs_cfg.get("num_obstacles", 10))
+        self.enable_static_obstacles = bool(self.static_obs_cfg.get("enable", True))
+        self.num_static_obstacles = int(self.static_obs_cfg.get("num_obstacles", 10))
         self.obstacle_clear_radius = float(self.static_obs_cfg.get("clear_radius", 1.0))
         self.obstacle_clear_margin = float(self.static_obs_cfg.get("clear_margin", 0.2))
 
@@ -105,7 +104,7 @@ class HoverEnv(
         )
         self.lidar_ground_half_extent = float(self.lidar_cfg.get("ground_half_extent", max(termination_xy, obstacle_xy_extent)))
 
-        self.obstacle_entities = []
+        self.static_obs_entities = []
         self.obstacle_sizes = torch.zeros((0, 3), device=self.device, dtype=gs.tc_float)
         self._obstacle_positions_env = torch.zeros((0, self.num_envs, 3), device=self.device, dtype=gs.tc_float)
 
@@ -149,7 +148,7 @@ class HoverEnv(
         )
 
         self._setup_shared_map_strategy()
-        self._add_random_obstacles()
+        self._add_static_obstacles()
 
         if bool(self.scene_cfg.get("show_target", False)):
             self.target = self.scene.add_entity(
@@ -184,8 +183,7 @@ class HoverEnv(
         self.scene.build(n_envs=self.num_envs)
         self._all_env_ids = list(range(self.num_envs))
         self._all_env_ids_tensor = torch.arange(self.num_envs, device=self.device, dtype=gs.tc_int)
-        self._randomize_obstacles(torch.arange(self.num_envs, device=self.device, dtype=gs.tc_int))
-
+        self._reset_static_obstacles(torch.arange(self.num_envs, device=self.device, dtype=gs.tc_int))
         pid_cfg = self.action_cfg["pid"]
         self.quad_mixer = mixer.QuadXMixer(
             roll_p=pid_cfg["roll"]["p"],
@@ -212,9 +210,7 @@ class HoverEnv(
             self.reward_functions[name] = getattr(self, "_reward_" + name)
             self.episode_sums[name] = torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_float)
 
-        self.obs_buf = torch.zeros((self.num_envs, self.num_obs), device=self.device, dtype=gs.tc_float)
         self.rew_buf = torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_float)
-        self.reset_buf = torch.ones((self.num_envs,), device=self.device, dtype=gs.tc_int)
         self.episode_length_buf = torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_int)
         self.commands = torch.zeros((self.num_envs, self.num_commands), device=self.device, dtype=gs.tc_float)
         self.next_commands = torch.zeros((self.num_envs, self.num_commands), device=self.device, dtype=gs.tc_float)
@@ -262,18 +258,70 @@ class HoverEnv(
         self.lidar_vbeams = int(self.lidar_cfg.get("vbeams", 4))
         self.lidar_hbeams = int(360 / self.lidar_hres)
         self.lidar_range = float(self.lidar_cfg.get("range", 4.0))
+        self.lidar_vertical_fov_deg_min = float(self.lidar_cfg.get("vertical_fov_deg_min", -10.0))
+        self.lidar_vertical_fov_deg_max = float(self.lidar_cfg.get("vertical_fov_deg_max", 20.0))
+
+        lidar_rep_cfg = env_cfg.get("lidar_representation", {})
+        self.use_sector_representation = bool(lidar_rep_cfg.get("use_sector_representation", True))
+        self.sector_az_bins = int(lidar_rep_cfg.get("sector_az_bins", 80))
+        self.sector_el_bins = int(lidar_rep_cfg.get("sector_el_bins", 40))
+        self.lidar_sector_dim = self.sector_az_bins * self.sector_el_bins
+        self.history_hz = max(1e-6, float(lidar_rep_cfg.get("history_hz", 10.0)))
+        self.history_k = max(1, int(lidar_rep_cfg.get("history_k", 5)))
+        self.distance_cap_m = float(lidar_rep_cfg.get("distance_cap_m", 10.0))
+        self.unknown_base = float(lidar_rep_cfg.get("unknown_base", 20.0))
+        self.no_hit_threshold = float(lidar_rep_cfg.get("no_hit_threshold", 999.0))
+        self.history_sample_interval = max(1, int(round((1.0 / self.history_hz) / self.dt)))
+
+        total_rays = self.lidar_hbeams * self.lidar_vbeams
+        self._lidar_hist_ranges = torch.zeros(
+            self.num_envs,
+            self.history_k,
+            total_rays,
+            device=self.device,
+            dtype=gs.tc_float,
+        )
+        self._lidar_hist_sensor_pos = torch.zeros(
+            self.num_envs,
+            self.history_k,
+            3,
+            device=self.device,
+            dtype=gs.tc_float,
+        )
+        self._lidar_hist_sensor_quat = torch.zeros(
+            self.num_envs,
+            self.history_k,
+            4,
+            device=self.device,
+            dtype=gs.tc_float,
+        )
+        self._lidar_hist_valid = torch.zeros(
+            self.num_envs,
+            self.history_k,
+            device=self.device,
+            dtype=torch.bool,
+        )
+        self._lidar_hist_head = torch.zeros(self.num_envs, device=self.device, dtype=gs.tc_int)
 
         self._setup_lidar_sensor()
+        self._build_ray_dirs_sensor_frame()
 
-        self.dyn_obs_num = getattr(self, "num_obstacles", 0)
+        self.num_dynamic_obstacles = getattr(self, "num_dynamic_obstacles", 0)
 
-        self.observation_spec = ObsSpec(
-            num_envs=self.num_envs,
-            lidar_hbeams=self.lidar_hbeams,
-            lidar_vbeams=self.lidar_vbeams,
-            dyn_obs_num=self.dyn_obs_num,
-            device=str(self.device),
-        )
+        if self.use_sector_representation:            self.observation_spec = ObsSpec(
+                num_envs=self.num_envs,
+                lidar_sector_dim=self.lidar_sector_dim,
+                num_dynamic_obstacles=self.num_dynamic_obstacles,
+                device=str(self.device),
+            )
+        else:
+            self.observation_spec = ObsSpec(
+                num_envs=self.num_envs,
+                lidar_hbeams=self.lidar_hbeams,
+                lidar_vbeams=self.lidar_vbeams,
+                num_dynamic_obstacles=self.num_dynamic_obstacles,
+                device=str(self.device),
+            )
         self.action_spec = ActionSpec(num_envs=self.num_envs, action_dim=self.num_actions)
 
     def step(self, action_td: TensorDict) -> TensorDict:
@@ -298,7 +346,6 @@ class HoverEnv(
         self.actions[envs_idx] = 0.0
         self.last_actions[envs_idx] = 0.0
         self.episode_length_buf[envs_idx] = 0
-        self.reset_buf[envs_idx] = True
         self.quad_mixer.reset(envs_idx)
 
         self.extras["episode"] = {}
@@ -317,11 +364,13 @@ class HoverEnv(
         self.last_rel_pos = self.commands - self.last_base_pos
 
         self._invalidate_lidar_scan_cache()
+        self._lidar_hist_valid[envs_idx] = False
+        self._lidar_hist_head[envs_idx] = 0
 
     def on_iteration_end(self):
         if bool(self.static_obs_cfg.get("reset_each_iteration", True)):
             self._shared_obstacle_positions = None
-            self._randomize_obstacles(self._all_env_ids_tensor)
+            self._reset_static_obstacles(self._all_env_ids_tensor)
 
         if bool(self.dynamic_obs_cfg.get("reset_each_iteration", True)) and getattr(
             self, "enable_dynamic_obstacles", False
@@ -332,6 +381,5 @@ class HoverEnv(
         self._invalidate_lidar_scan_cache()
 
     def reset(self) -> TensorDict:
-        self.reset_buf[:] = True
         self.reset_idx(torch.arange(self.num_envs, device=self.device, dtype=gs.tc_int))
         return self._build_obs_tensordict()

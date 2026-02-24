@@ -109,9 +109,9 @@ class LidarMixin:
                 faces_parts.append(box_faces + vertex_offset)
                 vertex_offset += box_vertices.shape[0]
 
-        if getattr(self, "enable_dynamic_obstacles", False) and getattr(self, "num_obstacles", 0) > 0:
-            for i in range(self.num_obstacles):
-                pos = self.dyn_obs_state[i, :3].cpu().numpy()
+        if getattr(self, "enable_dynamic_obstacles", False) and getattr(self, "num_dynamic_obstacles", 0) > 0:
+            for i in range(self.num_dynamic_obstacles):
+                pos = self.dyn_obs_state[i].cpu().numpy()
                 size = self.dyn_obs_sizes[i]
                 box_vertices, box_faces = self._build_box_mesh(center_xyz=pos, size_xyz=size)
                 vertices_parts.append(box_vertices)
@@ -216,15 +216,15 @@ class LidarMixin:
     def _update_lidar_mesh(self):
         if self.lidar_sensor is None or self.lidar_wp_mesh is None:
             return
-        if not getattr(self, "enable_dynamic_obstacles", False) or self.num_obstacles == 0:
+        if not getattr(self, "enable_dynamic_obstacles", False) or self.num_dynamic_obstacles == 0:
             return
         if not hasattr(self, "_lidar_vertex_tensor") or self._lidar_vertex_tensor is None:
             return
 
         num_static_verts = 4 + int(self.obstacle_sizes.shape[0]) * 8
 
-        for i in range(self.num_obstacles):
-            pos = self.dyn_obs_state[i, :3]
+        for i in range(self.num_dynamic_obstacles):
+            pos = self.dyn_obs_state[i]
             local_verts = self.dyn_obs_local_verts_torch[i]
             world_verts = local_verts + pos.unsqueeze(0)
             vert_offset = num_static_verts + i * 8
@@ -315,6 +315,217 @@ class LidarMixin:
 
         lidar_obs = (dist / self.lidar_range).reshape(self.num_envs, self.lidar_hbeams, self.lidar_vbeams).clamp(0.0, 1.0)
         return lidar_obs.unsqueeze(1)
+
+    @staticmethod
+    def _quat_xyzw_to_rotmat(quat_xyzw: torch.Tensor) -> torch.Tensor:
+        quat_xyzw = quat_xyzw / torch.norm(quat_xyzw, dim=-1, keepdim=True).clamp(min=1e-6)
+        x, y, z, w = quat_xyzw.unbind(dim=-1)
+        xx, yy, zz = x * x, y * y, z * z
+        xy, xz, yz = x * y, x * z, y * z
+        wx, wy, wz = w * x, w * y, w * z
+        rot = torch.stack(
+            (
+                1.0 - 2.0 * (yy + zz),
+                2.0 * (xy - wz),
+                2.0 * (xz + wy),
+                2.0 * (xy + wz),
+                1.0 - 2.0 * (xx + zz),
+                2.0 * (yz - wx),
+                2.0 * (xz - wy),
+                2.0 * (yz + wx),
+                1.0 - 2.0 * (xx + yy),
+            ),
+            dim=-1,
+        )
+        return rot.reshape(*quat_xyzw.shape[:-1], 3, 3)
+
+    def _build_ray_dirs_sensor_frame(self):
+        hbeams = int(self.lidar_hbeams)
+        vbeams = int(self.lidar_vbeams)
+
+        hmin = torch.deg2rad(
+            torch.tensor(float(self.lidar_cfg.get("horizontal_fov_deg_min", -180.0)), device=self.device, dtype=torch.float32)
+        )
+        hmax = torch.deg2rad(
+            torch.tensor(float(self.lidar_cfg.get("horizontal_fov_deg_max", 180.0)), device=self.device, dtype=torch.float32)
+        )
+        vmin = torch.deg2rad(
+            torch.tensor(float(self.lidar_cfg.get("vertical_fov_deg_min", -10.0)), device=self.device, dtype=torch.float32)
+        )
+        vmax = torch.deg2rad(
+            torch.tensor(float(self.lidar_cfg.get("vertical_fov_deg_max", 20.0)), device=self.device, dtype=torch.float32)
+        )
+
+        if hbeams > 1:
+            h_ratio = torch.linspace(0.0, 1.0, hbeams, device=self.device, dtype=torch.float32)
+        else:
+            h_ratio = torch.zeros(1, device=self.device, dtype=torch.float32)
+        if vbeams > 1:
+            v_ratio = torch.linspace(0.0, 1.0, vbeams, device=self.device, dtype=torch.float32)
+        else:
+            v_ratio = torch.zeros(1, device=self.device, dtype=torch.float32)
+
+        az = hmax - (hmax - hmin) * h_ratio
+        el = vmax - (vmax - vmin) * v_ratio
+        az_grid = az.unsqueeze(0).expand(vbeams, hbeams)
+        el_grid = el.unsqueeze(1).expand(vbeams, hbeams)
+
+        dirs = torch.stack(
+            (
+                torch.cos(az_grid) * torch.cos(el_grid),
+                torch.sin(az_grid) * torch.cos(el_grid),
+                torch.sin(el_grid),
+            ),
+            dim=-1,
+        ).reshape(vbeams * hbeams, 3)
+        self._ray_dirs_sensor_frame = dirs / torch.norm(dirs, dim=1, keepdim=True).clamp(min=1e-6)
+
+    def _vectors_to_sector_idx_body(self, vectors_body: torch.Tensor) -> torch.Tensor:
+        x = vectors_body[:, 0]
+        y = vectors_body[:, 1]
+        z = vectors_body[:, 2]
+        az = torch.atan2(y, x)
+        el = torch.atan2(z, torch.sqrt(x * x + y * y).clamp(min=1e-6))
+
+        az_idx = torch.floor((az + torch.pi) / (2.0 * torch.pi) * self.sector_az_bins).long()
+        az_idx = torch.remainder(az_idx, self.sector_az_bins)
+        el_idx = torch.floor((el + torch.pi * 0.5) / torch.pi * self.sector_el_bins).long()
+        el_idx = torch.clamp(el_idx, 0, self.sector_el_bins - 1)
+        return az_idx * self.sector_el_bins + el_idx
+
+    def _reshape_lidar_distances_to_flat(self, dist: torch.Tensor) -> torch.Tensor:
+        if dist.dim() == 4:
+            dist = dist[:, 0, :, :]
+        if dist.dim() == 3:
+            if dist.shape[1] == self.lidar_vbeams and dist.shape[2] == self.lidar_hbeams:
+                dist = dist.contiguous().reshape(self.num_envs, -1)
+            elif dist.shape[1] == self.lidar_hbeams and dist.shape[2] == self.lidar_vbeams:
+                dist = dist.permute(0, 2, 1).contiguous().reshape(self.num_envs, -1)
+            else:
+                dist = dist.reshape(self.num_envs, -1)
+        elif dist.dim() != 2:
+            dist = dist.reshape(self.num_envs, -1)
+        return dist
+
+    def _push_lidar_history_if_sample_tick(self):
+        if not bool(getattr(self, "use_sector_representation", False)):
+            return
+        if self.lidar_sensor is None:
+            return
+        if (self.global_step_counter % self.history_sample_interval) != 0:
+            return
+
+        if not self._has_lidar_scan_cache():
+            self._refresh_lidar_scan(update_mesh=True)
+
+        dist = self._reshape_lidar_distances_to_flat(self._lidar_distances_cache)
+
+        total_rays = self.lidar_hbeams * self.lidar_vbeams
+        dist = torch.nan_to_num(
+            dist,
+            nan=self.no_hit_threshold,
+            posinf=self.no_hit_threshold,
+            neginf=0.0,
+        ).clamp(0.0, self.no_hit_threshold)
+        if dist.shape[1] < total_rays:
+            pad = torch.full(
+                (self.num_envs, total_rays - dist.shape[1]),
+                fill_value=self.no_hit_threshold,
+                device=self.device,
+                dtype=dist.dtype,
+            )
+            dist = torch.cat([dist, pad], dim=1)
+        else:
+            dist = dist[:, :total_rays]
+
+        sensor_pos, sensor_quat = self._compute_lidar_sensor_pose()
+        env_ids = torch.arange(self.num_envs, device=self.device)
+        head = self._lidar_hist_head.to(torch.long)
+        self._lidar_hist_ranges[env_ids, head] = dist
+        self._lidar_hist_sensor_pos[env_ids, head] = sensor_pos
+        self._lidar_hist_sensor_quat[env_ids, head] = sensor_quat
+        self._lidar_hist_valid[env_ids, head] = True
+        self._lidar_hist_head = torch.remainder(head + 1, self.history_k).to(self._lidar_hist_head.dtype)
+
+    def _get_lidar_sector_features(self) -> torch.Tensor:
+        if not bool(getattr(self, "use_sector_representation", False)):
+            # Fallback path for A/B comparison
+            return self._get_lidar_distances()
+        if self.lidar_sensor is None:
+            raise RuntimeError("Lidar sensor is required for sector representation.")
+        if not hasattr(self, "_ray_dirs_sensor_frame") or self._ray_dirs_sensor_frame is None:
+            self._build_ray_dirs_sensor_frame()
+        if not self._has_lidar_scan_cache():
+            self._refresh_lidar_scan(update_mesh=True)
+        self._push_lidar_history_if_sample_tick()
+
+        num_sectors = self.sector_az_bins * self.sector_el_bins
+        sector_obs = torch.full(
+            (self.num_envs, num_sectors),
+            fill_value=float(self.unknown_base),
+            device=self.device,
+            dtype=torch.float32,
+        )
+        inf_val = float("inf")
+        total_rays = self.lidar_hbeams * self.lidar_vbeams
+        curr_pos = self.base_pos.to(torch.float32)
+        curr_rot = quat_to_R(self.base_quat).to(torch.float32)
+        curr_rot_t = curr_rot.transpose(1, 2)
+
+        for env_idx in range(self.num_envs):
+            valid_hist = torch.nonzero(self._lidar_hist_valid[env_idx], as_tuple=False).flatten()
+            if valid_hist.numel() == 0:
+                continue
+
+            d_near = torch.full((num_sectors,), inf_val, device=self.device, dtype=torch.float32)
+            d_unknown = torch.zeros((num_sectors,), device=self.device, dtype=torch.float32)
+
+            curr_pos_e = curr_pos[env_idx]
+            curr_rot_t_e = curr_rot_t[env_idx]
+
+            for hist_idx in valid_hist.tolist():
+                hist_ranges = self._lidar_hist_ranges[env_idx, hist_idx, :total_rays].to(torch.float32)
+                hist_ranges = torch.nan_to_num(
+                    hist_ranges,
+                    nan=self.no_hit_threshold,
+                    posinf=self.no_hit_threshold,
+                    neginf=0.0,
+                ).clamp(0.0, self.no_hit_threshold)
+                hist_pos = self._lidar_hist_sensor_pos[env_idx, hist_idx].to(torch.float32)
+                hist_quat = self._lidar_hist_sensor_quat[env_idx, hist_idx].to(torch.float32).unsqueeze(0)
+                hist_rot = self._quat_xyzw_to_rotmat(hist_quat).squeeze(0)
+
+                ray_world = (hist_rot @ self._ray_dirs_sensor_frame.T).T
+                ray_body = (curr_rot_t_e @ ray_world.T).T
+                offset_body = curr_rot_t_e @ (hist_pos - curr_pos_e)
+
+                hit_mask = hist_ranges < self.no_hit_threshold
+                obs_depth = torch.where(
+                    hit_mask,
+                    torch.clamp(hist_ranges, 0.0, self.distance_cap_m),
+                    torch.full_like(hist_ranges, self.distance_cap_m),
+                )
+                endpoint_body = offset_body.unsqueeze(0) + ray_body * obs_depth.unsqueeze(1)
+                endpoint_dist = torch.norm(endpoint_body, dim=1).clamp(0.0, self.distance_cap_m)
+                idx_all = self._vectors_to_sector_idx_body(endpoint_body)
+                d_unknown.scatter_reduce_(0, idx_all, endpoint_dist, reduce="amax", include_self=True)
+
+                if hit_mask.any():
+                    hit_ranges = torch.clamp(hist_ranges[hit_mask], 0.0, self.distance_cap_m)
+                    hit_points_body = offset_body.unsqueeze(0) + ray_body[hit_mask] * hit_ranges.unsqueeze(1)
+                    hit_dist = torch.norm(hit_points_body, dim=1).clamp(0.0, self.distance_cap_m)
+                    idx_hit = self._vectors_to_sector_idx_body(hit_points_body)
+                    d_near.scatter_reduce_(0, idx_hit, hit_dist, reduce="amin", include_self=True)
+
+            has_hit = torch.isfinite(d_near)
+            values = torch.where(
+                has_hit,
+                d_near.clamp(0.0, self.distance_cap_m),
+                self.unknown_base - d_unknown.clamp(0.0, self.distance_cap_m),
+            )
+            sector_obs[env_idx] = values.clamp(0.0, self.unknown_base)
+
+        return sector_obs
 
     def _visualize_lidar_from_cache(self):
         if not self.enable_lidar_vis:

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 from envs.hover_env import HoverEnv
-from navrl_rl.navrl_rl import PPO, PPOConfig, RunnerConfig, OnPolicyRunner, FeatureExtractorConfig, ActorConfig, CriticConfig
+from navrl_rl.navrl_rl import PPO, PPOConfig, RunnerConfig, OnPolicyRunner, ActorConfig, CriticConfig
 from navrl_rl.navrl_rl.adapters import TorchRLEnvAdapter
 
 import genesis as gs
@@ -41,15 +41,17 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
             raise ValueError(f"Non-finite tensor in preflight: {name}.")
 
     obs_zero = env.observation_spec.zero(device=str(env.device))
+    if not bool(getattr(env, "use_sector_representation", False)):
+        raise ValueError("Vector-lidar network requires use_sector_representation=true.")
+    if int(getattr(env, "lidar_sector_dim", -1)) != 3200:
+        raise ValueError(
+            f"Vector-lidar network requires lidar_sector_dim=3200, got {getattr(env, 'lidar_sector_dim', None)}."
+        )
+    lidar_shape = (num_envs, 3200)
     required_obs_shapes = {
-        ("agents", "observation", "state"): (num_envs, 8),
-        ("agents", "observation", "lidar"): (
-            num_envs,
-            1,
-            int(env.lidar_hbeams),
-            int(env.lidar_vbeams),
-        ),
-        ("agents", "observation", "dynamic_obstacle"): (num_envs, 1, int(env.dyn_obs_num), 10),
+        ("agents", "observation", "state"): (num_envs, 12),
+        ("agents", "observation", "lidar"): lidar_shape,
+        ("agents", "observation", "dynamic_obstacle"): (num_envs, 1, int(env.num_dynamic_obstacles), 10),
     }
     for key, expected_shape in required_obs_shapes.items():
         value = obs_zero.get(key)
@@ -67,6 +69,14 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
         f"num_envs={num_envs}, num_steps_per_env={num_steps_per_env}, "
         f"num_mini_batches={num_minibatches}, strict_finite_monitor={strict_finite_monitor}"
     )
+    print(
+        "[preflight] lidar_representation="
+        f"sector({env.sector_az_bins}x{env.sector_el_bins}={env.lidar_sector_dim}), "
+        f"history_hz={env.history_hz}, history_k={env.history_k}, "
+        f"distance_cap_m={env.distance_cap_m}, unknown_base={env.unknown_base}, "
+        f"no_hit_threshold={env.no_hit_threshold}, sample_interval={env.history_sample_interval}"
+    )
+    print("[preflight] vector_lidar_net=True, shared_backbone=False, action_head=beta")
     return strict_finite_monitor
 
 
@@ -129,18 +139,13 @@ def main():
     actor_hidden_dims = policy_cfg.get("actor_hidden_dims", [256, 256, 128])
     critic_hidden_dims = policy_cfg.get("critic_hidden_dims", actor_hidden_dims)
     if actor_hidden_dims != critic_hidden_dims:
-        # Current PPO uses a shared feature MLP for actor/critic.
         print(
-            f"[WARN] actor_hidden_dims={actor_hidden_dims} != critic_hidden_dims={critic_hidden_dims}; "
-            f"using actor_hidden_dims for shared MLP."
+            f"[INFO] actor_hidden_dims={actor_hidden_dims}, critic_hidden_dims={critic_hidden_dims} "
+            "(network_arch active: these fields are deprecated for network topology)."
         )
 
     # 构建 PPOConfig（使用嵌套 dataclass）
     ppo_cfg = PPOConfig(
-        feature_extractor=FeatureExtractorConfig(
-            learning_rate=algo_cfg.get("learning_rate", 0.0003),
-            dyn_obs_num=env.dyn_obs_num,
-        ),
         actor=ActorConfig(
             learning_rate=algo_cfg.get("learning_rate", 0.0003),
             clip_ratio=algo_cfg.get("clip_param", 0.2),
@@ -185,6 +190,14 @@ def main():
         resume_path = Path(args.resume_ckpt)
         if not resume_path.is_file():
             raise FileNotFoundError(f"Checkpoint not found: {resume_path}")
+        ckpt_meta = torch.load(str(resume_path), map_location="cpu")
+        expected_arch = getattr(policy, "arch_version", None)
+        ckpt_arch = ckpt_meta.get("arch_version", None)
+        if expected_arch is not None and ckpt_arch != expected_arch:
+            raise ValueError(
+                f"Checkpoint arch_version mismatch: expected {expected_arch}, got {ckpt_arch}. "
+                "Legacy checkpoints are not supported by the current network; please retrain."
+            )
         runner.load(str(resume_path))
         print(f"resumed from checkpoint: {resume_path} (iteration={runner._iter})")
         if runner_cfg.max_iterations <= runner._iter:

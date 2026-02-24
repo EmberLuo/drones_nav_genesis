@@ -3,7 +3,7 @@ import numpy as np
 import torch
 import genesis as gs
 
-from envs.scenario.goal_respawn import gs_rand_float
+from envs.scenario.utils import gs_rand_float
 
 
 class ObstacleMixin:
@@ -41,12 +41,12 @@ class ObstacleMixin:
         self.enable_dynamic_obstacles = bool(self.dyn_obs_cfg.get("enable", False))
 
         if not self.enable_dynamic_obstacles:
-            self.num_obstacles = 0
+            self.num_dynamic_obstacles = 0
             self.dyn_obs_sizes_tensor = torch.zeros((0, 3), device=self.device, dtype=torch.float32)
             self.dyn_obs_is_2d_tensor = torch.zeros((0,), device=self.device, dtype=torch.float32)
             return
 
-        self.num_obstacles = int(self.dyn_obs_cfg.get("num_obstacles", 40))
+        self.num_dynamic_obstacles = int(self.dyn_obs_cfg.get("num_obstacles", 40))
         self.obs_sizes = self.dyn_obs_cfg.get("obs_size_categories", [0.25, 0.5, 0.75, 1.0])
         self.obs_height_3d = float(self.dyn_obs_cfg.get("obs_height_3d", 1.0))
         self.obs_height_2d = float(self.dyn_obs_cfg.get("obs_height_2d", 5.0))
@@ -69,7 +69,7 @@ class ObstacleMixin:
 
         n_size_categories = max(len(self.obs_sizes), 1)
 
-        for i in range(self.num_obstacles):
+        for i in range(self.num_dynamic_obstacles):
             category_idx = i // self.obstacles_per_category
             size_idx = category_idx % n_size_categories
             is_2d = category_idx >= n_size_categories
@@ -101,14 +101,14 @@ class ObstacleMixin:
                 torch.tensor(local_verts, device=self.device, dtype=torch.float32)
             )
 
-        self.dyn_obs_state = torch.zeros(self.num_obstacles, 13, device=self.device)
-        self.dyn_obs_goal = torch.zeros(self.num_obstacles, 3, device=self.device)
-        self.dyn_obs_vel = torch.zeros(self.num_obstacles, 3, device=self.device)
+        self.dyn_obs_state = torch.zeros(self.num_dynamic_obstacles, 3, device=self.device)
+        self.dyn_obs_goal = torch.zeros(self.num_dynamic_obstacles, 3, device=self.device)
+        self.dyn_obs_vel = torch.zeros(self.num_dynamic_obstacles, 3, device=self.device)
         self.dyn_obs_step_count = 0
 
         for i, pos in enumerate(self.dyn_obs_init_pos):
-            self.dyn_obs_state[i, :3] = torch.tensor(pos, device=self.device)
-            self.dyn_obs_goal[i] = self.dyn_obs_state[i, :3]
+            self.dyn_obs_state[i] = torch.tensor(pos, device=self.device)
+            self.dyn_obs_goal[i] = self.dyn_obs_state[i]
 
         if self.dyn_obs_local_verts_torch:
             self.dyn_obs_local_verts_torch = torch.stack(self.dyn_obs_local_verts_torch, dim=0)
@@ -140,10 +140,10 @@ class ObstacleMixin:
         return x, y
 
     def move_dynamic_obstacle(self):
-        if not getattr(self, "enable_dynamic_obstacles", False) or self.num_obstacles == 0:
+        if not getattr(self, "enable_dynamic_obstacles", False) or self.num_dynamic_obstacles == 0:
             return
 
-        goal_dist = torch.norm(self.dyn_obs_state[:, :3] - self.dyn_obs_goal, dim=1)
+        goal_dist = torch.norm(self.dyn_obs_state - self.dyn_obs_goal, dim=1)
         need_new_goal = goal_dist < float(self.dyn_obs_cfg.get("goal_change_threshold", 0.5))
 
         if need_new_goal.sum() > 0:
@@ -163,34 +163,34 @@ class ObstacleMixin:
         interval_steps = max(1, int(float(self.dyn_obs_cfg.get("vel_update_interval", 2.0)) / self.dt))
         if self.dyn_obs_step_count % interval_steps == 0:
             vel_range = self.dyn_obs_cfg.get("vel_range", [0.5, 1.0])
-            vel_norms = torch.rand(self.num_obstacles, 1, device=self.device)
+            vel_norms = torch.rand(self.num_dynamic_obstacles, 1, device=self.device)
             vel_norms = vel_norms * (vel_range[1] - vel_range[0]) + vel_range[0]
 
-            direction = self.dyn_obs_goal - self.dyn_obs_state[:, :3]
+            direction = self.dyn_obs_goal - self.dyn_obs_state
             norm = torch.norm(direction, dim=1, keepdim=True).clamp(min=1e-6)
             self.dyn_obs_vel = vel_norms * (direction / norm)
 
-        self.dyn_obs_state[:, :3] += self.dyn_obs_vel * self.dt
+        self.dyn_obs_state += self.dyn_obs_vel * self.dt
 
-        for i in range(self.num_obstacles):
+        for i in range(self.num_dynamic_obstacles):
             if self.dyn_obs_is_2d[i]:
                 self.dyn_obs_state[i, 2] = self.obs_z_2d
 
         for i, entity in enumerate(self.dyn_obs_entities):
-            x, y, z = self.dyn_obs_state[i, :3].cpu().numpy()
+            x, y, z = self.dyn_obs_state[i].cpu().numpy()
             entity.set_pos([x, y, z])
 
         self.dyn_obs_step_count += 1
 
     def _reset_dynamic_obstacles(self):
-        if not getattr(self, "enable_dynamic_obstacles", False) or self.num_obstacles == 0:
+        if not getattr(self, "enable_dynamic_obstacles", False) or self.num_dynamic_obstacles == 0:
             return
 
         dyn_obs_clear_total = self.obstacle_clear_radius + self.obstacle_clear_margin + float(
             self.dyn_obs_cfg.get("clear_extra_margin", 0.5)
         )
 
-        for i in range(self.num_obstacles):
+        for i in range(self.num_dynamic_obstacles):
             category_idx = i // self.obstacles_per_category
             size_idx = category_idx % max(len(self.obs_sizes), 1)
             is_2d = category_idx >= max(len(self.obs_sizes), 1)
@@ -204,7 +204,7 @@ class ObstacleMixin:
                     self.obs_spawn_z_range[1] - self.obs_spawn_z_range[0]
                 ) + self.obs_spawn_z_range[0]
 
-            self.dyn_obs_state[i, :3] = torch.tensor([x, y, z], device=self.device)
+            self.dyn_obs_state[i] = torch.tensor([x, y, z], device=self.device)
             self.dyn_obs_vel[i] = 0.0
 
             local_range = self.dyn_obs_cfg.get("local_range", [3.0, 3.0, 1.5])
@@ -217,7 +217,7 @@ class ObstacleMixin:
 
             vel_range = self.dyn_obs_cfg.get("vel_range", [0.5, 1.0])
             vel_norm = torch.rand(1, device=self.device) * (vel_range[1] - vel_range[0]) + vel_range[0]
-            direction = self.dyn_obs_goal[i, :3] - self.dyn_obs_state[i, :3]
+            direction = self.dyn_obs_goal[i] - self.dyn_obs_state[i]
             norm = torch.norm(direction, dim=-1, keepdim=True).clamp(min=1e-6)
             self.dyn_obs_vel[i] = vel_norm * (direction / norm)
 
@@ -226,11 +226,11 @@ class ObstacleMixin:
         self.dyn_obs_step_count = 0
 
     def _check_dyn_obs_collision(self) -> torch.Tensor:
-        if not getattr(self, "enable_dynamic_obstacles", False) or self.num_obstacles == 0:
+        if not getattr(self, "enable_dynamic_obstacles", False) or self.num_dynamic_obstacles == 0:
             return torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
 
         drone_pos = self.base_pos
-        obs_pos = self.dyn_obs_state[:, :3]
+        obs_pos = self.dyn_obs_state
 
         distances = torch.cdist(drone_pos, obs_pos)
         min_distances, _ = distances.min(dim=1)
@@ -244,17 +244,17 @@ class ObstacleMixin:
 
         return min_distances < float(threshold)
 
-    def _add_random_obstacles(self):
-        if not self.enable_random_obstacles or self.num_random_obstacles <= 0:
+    def _add_static_obstacles(self):
+        if not self.enable_static_obstacles or self.num_static_obstacles <= 0:
             return
 
         colors = ((0.55, 0.55, 0.55), (0.62, 0.62, 0.62), (0.68, 0.68, 0.68), (0.74, 0.74, 0.74))
         sizes = []
 
-        for obstacle_idx in range(self.num_random_obstacles):
+        for obstacle_idx in range(self.num_static_obstacles):
             size = np.random.uniform(self.obstacle_size_min, self.obstacle_size_max).astype(np.float32)
             sizes.append(size)
-            self.obstacle_entities.append(
+            self.static_obs_entities.append(
                 self.scene.add_entity(
                     morph=gs.morphs.Box(
                         size=tuple(size.tolist()),
@@ -270,7 +270,7 @@ class ObstacleMixin:
 
         self.obstacle_sizes = torch.tensor(np.asarray(sizes), device=self.device, dtype=gs.tc_float)
         self._obstacle_positions_env = torch.zeros(
-            (self.num_random_obstacles, self.num_envs, 3),
+            (self.num_static_obstacles, self.num_envs, 3),
             device=self.device,
             dtype=gs.tc_float,
         )
@@ -312,8 +312,8 @@ class ObstacleMixin:
 
         return px, py
 
-    def _randomize_obstacles(self, envs_idx):
-        if len(self.obstacle_entities) == 0 or len(envs_idx) == 0:
+    def _reset_static_obstacles(self, envs_idx):
+        if len(self.static_obs_entities) == 0 or len(envs_idx) == 0:
             return
 
         env_ids = (
@@ -331,7 +331,7 @@ class ObstacleMixin:
                 env_0_id = torch.tensor([0], device=self.device, dtype=gs.tc_int)
                 self._shared_obstacle_positions = []
 
-                for obstacle_idx, _ in enumerate(self.obstacle_entities):
+                for obstacle_idx, _ in enumerate(self.static_obs_entities):
                     size = self.obstacle_sizes[obstacle_idx]
                     half_size_xy = torch.maximum(size[0], size[1]) * 0.5
                     px, py = self._sample_obstacle_positions(env_0_id, half_size_xy)
@@ -339,14 +339,14 @@ class ObstacleMixin:
                     pos = torch.stack((px, py, pz), dim=1)
                     self._shared_obstacle_positions.append(pos)
 
-            for obstacle_idx, obstacle in enumerate(self.obstacle_entities):
+            for obstacle_idx, obstacle in enumerate(self.static_obs_entities):
                 pos = self._shared_obstacle_positions[obstacle_idx]
                 pos_expanded = pos.expand(len(env_ids), -1)
                 obstacle.set_pos(pos_expanded, envs_idx=env_ids, zero_velocity=True)
                 self._obstacle_positions_env[obstacle_idx, env_ids, :] = pos_expanded
 
         else:
-            for obstacle_idx, obstacle in enumerate(self.obstacle_entities):
+            for obstacle_idx, obstacle in enumerate(self.static_obs_entities):
                 size = self.obstacle_sizes[obstacle_idx]
                 half_size_xy = torch.maximum(size[0], size[1]) * 0.5
                 px, py = self._sample_obstacle_positions(env_ids, half_size_xy)

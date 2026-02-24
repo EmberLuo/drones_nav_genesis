@@ -77,6 +77,8 @@ class StepPipelineMixin:
 
     def _post_physics_update(self):
         self.episode_length_buf += 1
+        if hasattr(self, "global_step_counter"):
+            self.global_step_counter += 1
 
         self.last_base_pos[:] = self.base_pos
         self.base_pos[:] = self.drone.get_pos()
