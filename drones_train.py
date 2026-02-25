@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from envs.hover_env import HoverEnv
 from point_rl import PPO
-from point_rl.adapters import TorchRLEnvAdapter
+from point_rl.point_rl.adapters import TorchRLEnvAdapter
 
 import genesis as gs
 from datetime import datetime
