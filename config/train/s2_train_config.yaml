@@ -9,7 +9,7 @@ algorithm:
   action_eps: 0.0001
   skip_nonfinite_update: true
   num_learning_epochs: 4
-  num_mini_batches: 16
+  num_mini_batches: 32
 
 runner:
   max_iterations: 500

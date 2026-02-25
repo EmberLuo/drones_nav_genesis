@@ -4,9 +4,23 @@ from genesis.utils.geom import quat_to_R
 
 
 class RewardMixin:
+    def _height_for_penalty(self) -> torch.Tensor:
+        """Return height in configured reference frame for z-penalty."""
+        mode = str(self.reward_cfg.get("height_reference", "world")).lower()
+        height_world = self.base_pos[:, 2]
+
+        if mode in ("target", "goal", "command"):
+            return height_world - self.commands[:, 2]
+        if mode in ("episode_start", "relative_episode_start", "spawn"):
+            return height_world - self.episode_start_pos[:, 2]
+        if mode in ("init_state", "base_init", "relative_init"):
+            return height_world - self.base_init_pos[2]
+        return height_world
+
     def _reward_target(self):
-        target_rew = torch.square(self.last_rel_pos) - torch.square(self.rel_pos)
-        return torch.sum(target_rew, dim=1)
+        last_dist = torch.norm(self.last_rel_pos, dim=1)
+        curr_dist = torch.norm(self.rel_pos, dim=1)
+        return last_dist - curr_dist
 
     def _reward_smooth(self):
         """Smoothness reward combining bodyrate penalty and action difference.
@@ -19,7 +33,7 @@ class RewardMixin:
         term_omega = torch.norm(self.base_ang_vel, dim=1)  # [N]
         
         # Action difference term: ||a - a_last||
-        term_actdiff = torch.sum(torch.abs(self.actions - self.last_actions), dim=1)  # [N]
+        term_actdiff = torch.norm(self.actions - self.last_actions, dim=1)  # [N]
         
         # Combine both terms (will be multiplied by negative scale in config)
         return term_omega + term_actdiff
@@ -51,7 +65,15 @@ class RewardMixin:
         if not getattr(self, "enable_dynamic_obstacles", False) or self.num_dynamic_obstacles == 0:
             return torch.full((self.num_envs,), float("inf"), device=self.device, dtype=gs.tc_float)
 
-        distances = torch.cdist(self.base_pos, self.dyn_obs_state)
+        # Distance from drone center to axis-aligned dynamic box surface.
+        # For each env i and obstacle j:
+        #   delta = |p_i - c_j| - half_size_j
+        #   d_ij = ||max(delta, 0)||_2
+        centers = self.dyn_obs_state.to(dtype=self.base_pos.dtype)                     # [M, 3]
+        half_sizes = 0.5 * self.dyn_obs_sizes_tensor.to(dtype=self.base_pos.dtype)     # [M, 3]
+        delta = torch.abs(self.base_pos.unsqueeze(1) - centers.unsqueeze(0)) - half_sizes.unsqueeze(0)
+        outside = torch.clamp(delta, min=0.0)
+        distances = torch.norm(outside, dim=2)                                          # [N, M]
         min_distances, _ = distances.min(dim=1)
         return min_distances
 
@@ -60,8 +82,9 @@ class RewardMixin:
         min_static = self._min_static_obstacle_distance()
         min_dynamic = self._min_dynamic_obstacle_distance()
         min_distances = torch.minimum(min_static, min_dynamic)
+        esdf_lambda = self.reward_cfg.get("esdf_lambda", 1.0)
         k = self.reward_cfg.get("esdf_k", 2.0)
-        return 1.0 - torch.exp(-k * min_distances.square())
+        return esdf_lambda * (1.0 - torch.exp(-k * min_distances.square()))
 
     def _reward_vel(self):
         v_max = self.reward_cfg.get("v_max", 10.0)
@@ -70,22 +93,18 @@ class RewardMixin:
         return -torch.exp(excess) + 1.0
 
     def _reward_thrust(self):
-        # Penalise thrust deviation from hover: r_thrust = |T - T_hover|
-        # throttle_cmd is in [0, 1]; hover throttle ≈ 1 / twr_max (normalised)
-        hover_throttle = 1.0 / float(self.action_cfg.get("twr_max", 3.5))
-        return torch.abs(self.throttle_cmd - hover_throttle)
+        # Paper-aligned normalized thrust penalty:
+        # |T - g| / g == |T/g - 1|, where T/g is approximated by collective*twr_max.
+        twr_max = float(self.action_cfg.get("twr_max", 3.5))
+        collective = self.throttle_cmd.square()
+        t_over_g = collective * twr_max
+        return torch.abs(t_over_g - 1.0)
 
     def _reward_height_penalty(self):
         height_range = self.reward_cfg.get("height_range", [0.2, 4.0])
-        min_height, max_height = height_range[0], height_range[1]
-
-        height = self.base_pos[:, 2]
-        penalty = torch.zeros_like(height)
-
-        high_mask = height > (max_height + 0.2)
-        penalty[high_mask] = (height[high_mask] - max_height - 0.2) ** 2
-
-        low_mask = height < (min_height - 0.2)
-        penalty[low_mask] = (min_height - 0.2 - height[low_mask]) ** 2
-
-        return penalty
+        min_height = float(self.reward_cfg.get("z_min", height_range[0]))
+        max_height = float(self.reward_cfg.get("z_max", height_range[1]))
+        height = self._height_for_penalty()
+        high_term = torch.clamp(height - max_height, min=0.0)
+        low_term = torch.clamp(min_height - height, min=0.0)
+        return torch.maximum(high_term, low_term)
