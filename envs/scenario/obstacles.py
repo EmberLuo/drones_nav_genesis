@@ -164,13 +164,13 @@ class ObstacleMixin:
 
         self.dyn_obs_state += self.dyn_obs_vel * self.dt
 
-        for i in range(self.num_dynamic_obstacles):
-            if self.dyn_obs_is_2d[i]:
-                self.dyn_obs_state[i, 2] = self.obs_z_2d
+        if self.num_dynamic_obstacles > 0:
+            is_2d_mask = self.dyn_obs_is_2d_tensor > 0.5
+            if torch.any(is_2d_mask):
+                self.dyn_obs_state[is_2d_mask, 2] = self.obs_z_2d
 
         for i, entity in enumerate(self.dyn_obs_entities):
-            x, y, z = self.dyn_obs_state[i].cpu().numpy()
-            entity.set_pos([x, y, z])
+            entity.set_pos(self.dyn_obs_state[i])
 
         self.dyn_obs_step_count += 1
 

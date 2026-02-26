@@ -82,8 +82,11 @@ class GoalRespawnMixin:
                 device=self.device,
                 dtype=torch.float32,
             )
-            for i, rid in enumerate(remaining.tolist()):
-                positions[rid] = fallback[i % fallback.shape[0]]
+            slot = torch.remainder(
+                torch.arange(remaining.shape[0], device=self.device),
+                fallback.shape[0],
+            ).to(torch.long)
+            positions[remaining] = fallback[slot]
 
         return positions
 
@@ -113,29 +116,33 @@ class GoalRespawnMixin:
 
         static_obstacles = getattr(self, "_obstacle_positions_env", None)
         dyn_obstacles = getattr(self, "dyn_obs_state", None)
+        static_xy = None
+        dyn_xy = None
+
+        if static_obstacles is not None and static_obstacles.shape[0] > 0:
+            static_xy = static_obstacles[:, 0, :2].to(dtype=positions.dtype)
+        if dyn_obstacles is not None and dyn_obstacles.shape[0] > 0:
+            dyn_xy = dyn_obstacles[:, :2].to(dtype=positions.dtype)
 
         for attempt in range(max_attempts):
             positions[:, 0] = gs_rand_float(x_range[0], x_range[1], (n_envs,), self.device)
             positions[:, 1] = gs_rand_float(y_range[0], y_range[1], (n_envs,), self.device)
             positions[:, 2] = gs_rand_float(z_range[0], z_range[1], (n_envs,), self.device)
 
+            if attempt >= (max_attempts - 1):
+                break
+
             valid_mask = torch.ones(n_envs, dtype=torch.bool, device=self.device)
 
-            if static_obstacles is not None and static_obstacles.shape[0] > 0:
-                for obs_idx in range(static_obstacles.shape[0]):
-                    obs_pos = static_obstacles[obs_idx, 0, :2]
-                    dist_xy = torch.norm(positions[:, :2] - obs_pos.unsqueeze(0), dim=1)
-                    if attempt < max_attempts - 1:
-                        valid_mask &= dist_xy > base_margin
+            if static_xy is not None:
+                static_dist = torch.cdist(positions[:, :2], static_xy)
+                valid_mask &= static_dist.amin(dim=1) > base_margin
 
-            if dyn_obstacles is not None and dyn_obstacles.shape[0] > 0:
-                for obs_idx in range(dyn_obstacles.shape[0]):
-                    obs_pos = dyn_obstacles[obs_idx, :2]
-                    dist_xy = torch.norm(positions[:, :2] - obs_pos.unsqueeze(0), dim=1)
-                    if attempt < max_attempts - 1:
-                        valid_mask &= dist_xy > (base_margin * dyn_scale)
+            if dyn_xy is not None:
+                dyn_dist = torch.cdist(positions[:, :2], dyn_xy)
+                valid_mask &= dyn_dist.amin(dim=1) > (base_margin * dyn_scale)
 
-            if valid_mask.all():
+            if bool(valid_mask.all()):
                 break
 
         return positions
@@ -146,4 +153,3 @@ class GoalRespawnMixin:
             .nonzero(as_tuple=False)
             .flatten()
         )
-

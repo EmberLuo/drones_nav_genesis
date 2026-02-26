@@ -137,7 +137,6 @@ class StepPipelineMixin:
         next_obs.set(("truncated"), truncated_mask.unsqueeze(-1))
 
         transition = TensorDict({"next": next_obs}, batch_size=self.num_envs)
-        self._validate_step_tensordict(transition, self.num_envs)
         return transition
 
     def _step_pipeline(self, action_td: TensorDict) -> TensorDict:

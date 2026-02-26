@@ -142,7 +142,7 @@ env_cfg:
     esdf_lambda: 1.0
     v_max: 10.0
     reward_scales:
-      target: 20.0
+      target: 100.0
       smooth: -0.1
       safety: 1.0
       vel: 0.01

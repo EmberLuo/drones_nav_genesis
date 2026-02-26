@@ -51,43 +51,12 @@ class OnPolicyRunner:
             self._tb_writer = None
 
     @staticmethod
-    def _tensor_stats(tensor):
-        if tensor is None:
-            return {}
-        if not isinstance(tensor, torch.Tensor):
-            try:
-                tensor = torch.as_tensor(tensor)
-            except Exception:
-                return {}
-        if tensor.numel() == 0:
-            return {"numel": 0}
-        tensor = tensor.detach().float()
-        return {
-            "min": float(torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0).min().item()),
-            "max": float(torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0).max().item()),
-            "mean": float(torch.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0).mean().item()),
-            "finite_ratio": float(torch.isfinite(tensor).float().mean().item()),
-        }
-
-    @staticmethod
     def _episode_metric_tag(key: str) -> str:
         if key.startswith("rew_"):
             return f"Episode/Reward/{key[4:]}"
         if key == "nonfinite_control":
             return "Episode/Diagnostics/nonfinite_control"
         return f"Episode/Metrics/{key}"
-
-    def _update_collect_stats(self, action_td, next_td):
-        action = action_td.get(("agents", "action"), None)
-        reward = next_td.get(("agents", "reward"), None)
-        done = next_td.get(("done"), None)
-
-        stats = {
-            "action": self._tensor_stats(action),
-            "reward": self._tensor_stats(reward),
-            "done": self._tensor_stats(done),
-        }
-        self._last_collect_stats = stats
 
     def _assert_finite_train_info(self, info):
         if not self.strict_finite_monitor:
@@ -103,7 +72,8 @@ class OnPolicyRunner:
                 nonfinite.append((key, float(value_tensor.flatten()[0].item())))
         if nonfinite:
             print("[OnPolicyRunner] Non-finite training metrics detected:", nonfinite)
-            print("[OnPolicyRunner] Last rollout stats:", self._last_collect_stats)
+            if self._last_collect_stats:
+                print("[OnPolicyRunner] Last rollout stats:", self._last_collect_stats)
             raise RuntimeError(
                 "Training produced non-finite metrics. "
                 "Aborting before next collect() to prevent physics-side NaN escalation."
@@ -156,10 +126,9 @@ class OnPolicyRunner:
                 td = self.policy(obs.clone())
                 env_out = self.env.step(td)
 
-            transition = td.detach().clone()
-            next_td = env_out["next"].detach().clone()
+            transition = td.detach()
+            next_td = env_out["next"].detach()
             transition.set("next", next_td)
-            self._update_collect_stats(td, next_td)
 
             # Process step for logging
             self._process_env_step(next_td)
@@ -174,7 +143,7 @@ class OnPolicyRunner:
                 raise RuntimeError(f"OnPolicyRunner.collect missing required keys: {', '.join(missing)}")
 
             self.storage.add(transition)
-            obs = transition["next"].clone()
+            obs = transition["next"]
         self._last_obs = obs
         return self.storage.as_tensordict()
 
