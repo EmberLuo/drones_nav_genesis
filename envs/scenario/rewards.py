@@ -58,7 +58,7 @@ class RewardMixin:
         if hasattr(self, "_get_lidar_min_distance_m"):
             return self._get_lidar_min_distance_m()
         # Fallback for legacy implementations.
-        lidar_distances = self._get_lidar_distances() * self.lidar_range
+        lidar_distances = self._get_lidar_distances()
         return lidar_distances.reshape(self.num_envs, -1).amin(dim=1)
 
     def _min_dynamic_obstacle_distance(self) -> torch.Tensor:

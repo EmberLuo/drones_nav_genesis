@@ -9,37 +9,23 @@ class ObsSpec:
     def __init__(
         self,
         num_envs: int,
-        lidar_hbeams: int | None = None,
-        lidar_vbeams: int | None = None,
-        lidar_sector_dim: int | None = None,
+        lidar_sector_dim: int = 3200,
         dyn_obs_max_count: int = 0,
         device: str = "cpu",
     ):
         self.num_envs = num_envs
-        self.lidar_hbeams = lidar_hbeams
-        self.lidar_vbeams = lidar_vbeams
         self.lidar_sector_dim = lidar_sector_dim
         self.dyn_obs_max_count = dyn_obs_max_count
         self.device = device
 
     def zero(self, device: str = None) -> TensorDict:
         target_device = device if device is not None else self.device
-        if self.lidar_sector_dim is not None:
-            lidar_zeros = torch.zeros(
-                self.num_envs,
-                self.lidar_sector_dim,
-                dtype=torch.float32,
-                device=target_device,
-            )
-        else:
-            lidar_zeros = torch.zeros(
-                self.num_envs,
-                1,
-                self.lidar_hbeams,
-                self.lidar_vbeams,
-                dtype=torch.float32,
-                device=target_device,
-            )
+        lidar_zeros = torch.zeros(
+            self.num_envs,
+            self.lidar_sector_dim,
+            dtype=torch.float32,
+            device=target_device,
+        )
         return TensorDict(
             {
                 ("agents", "observation", "state"): torch.zeros(
@@ -184,10 +170,7 @@ class ObservationMixin:
         return dyn_obs
 
     def _build_obs_tensordict(self) -> TensorDict:
-        if bool(getattr(self, "use_sector_representation", False)):
-            lidar_obs = self._get_lidar_sector_features()
-        else:
-            lidar_obs = self._get_lidar_distances()
+        lidar_obs = self._get_lidar_sector_features()
         state_obs = self._build_state_obs_14()
         dyn_obs = self._build_dynobs_obs()
 
@@ -201,10 +184,7 @@ class ObservationMixin:
         )
 
     def _validate_step_tensordict(self, td: TensorDict, n_envs: int):
-        if bool(getattr(self, "use_sector_representation", False)):
-            lidar_shape = (n_envs, self.lidar_sector_dim)
-        else:
-            lidar_shape = (n_envs, 1, self.lidar_hbeams, self.lidar_vbeams)
+        lidar_shape = (n_envs, self.lidar_sector_dim)
         required_keys = {
             ("next", "agents", "observation", "state"): (n_envs, 14),
             ("next", "agents", "observation", "lidar"): lidar_shape,

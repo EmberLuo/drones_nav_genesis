@@ -42,13 +42,24 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
             raise ValueError(f"Non-finite tensor in preflight: {name}.")
 
     obs_zero = env.observation_spec.zero(device=str(env.device))
-    if not bool(getattr(env, "use_sector_representation", False)):
-        raise ValueError("Vector-lidar network requires use_sector_representation=true.")
     lidar_vector_dim = int(getattr(PPO, "LIDAR_VECTOR_DIM", 3200))
     if int(getattr(env, "lidar_sector_dim", -1)) != lidar_vector_dim:
         raise ValueError(
             f"Vector-lidar network requires lidar_sector_dim={lidar_vector_dim}, "
             f"got {getattr(env, 'lidar_sector_dim', None)}."
+        )
+    lidar_type = str(getattr(env, "lidar_cfg", {}).get("type", "")).lower()
+    livox_types = {"avia", "horizon", "hap", "mid360", "mid40", "mid70", "tele"}
+    if lidar_type not in livox_types:
+        raise ValueError(
+            f"Paper lidar pipeline only supports Livox solid-state sensors, got lidar.type={lidar_type!r}."
+        )
+    min_lidar_rays = 10000
+    lidar_num_rays = int(getattr(env, "lidar_num_rays", 0))
+    if lidar_num_rays < min_lidar_rays:
+        raise ValueError(
+            f"Lidar ray count too low for dense paper pipeline: got {lidar_num_rays}, "
+            f"expected >= {min_lidar_rays}."
         )
     lidar_shape = (num_envs, lidar_vector_dim)
     required_obs_shapes = {
@@ -88,6 +99,7 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
     print(
         "[preflight] lidar_representation="
         f"sector({env.sector_az_bins}x{env.sector_el_bins}={env.lidar_sector_dim}), "
+        f"lidar_type={lidar_type}, lidar_num_rays={lidar_num_rays}, "
         f"history_hz={env.history_hz}, history_k={env.history_k}, "
         f"distance_cap_m={env.distance_cap_m}, unknown_base={env.unknown_base}, "
         f"no_hit_threshold={env.no_hit_threshold}, sample_interval={env.history_sample_interval}"

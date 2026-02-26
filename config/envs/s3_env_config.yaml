@@ -102,12 +102,6 @@ env_cfg:
     range: 4.0
     max_range: 30.0
     update_frequency_hz: 10.0
-    horizontal_line_num: 36
-    vertical_line_num: 4
-    horizontal_fov_deg_min: -180.0
-    horizontal_fov_deg_max: 180.0
-    vertical_fov_deg_min: -10.0
-    vertical_fov_deg_max: 20.0
     sensor_translation: [0.0, 0.0, 0.05]
     ground_half_extent: 3.0
     visualize: true
@@ -116,9 +110,9 @@ env_cfg:
     point_radius: 0.015
 
   lidar_representation:
-    use_sector_representation: true
     sector_az_bins: 80
     sector_el_bins: 40
+    env_chunk_size: 256
     history_hz: 10.0
     history_k: 5
     distance_cap_m: 10.0

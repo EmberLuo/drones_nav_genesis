@@ -357,7 +357,7 @@ class HoverEnv(
         )
         self.lidar_vis_stride = max(1, int(self.lidar_cfg.get("vis_stride", 2)))
         self.lidar_max_points = int(self.lidar_cfg.get("max_points", 200))
-        self.lidar_max_range = float(self.lidar_cfg.get("max_range", 30.0))
+        self.lidar_sensor_max_range_m = float(self.lidar_cfg.get("max_range", 30.0))
         self.lidar_point_radius = float(self.lidar_cfg.get("point_radius", 0.015))
         self.lidar_sensor_translation = torch.tensor(
             self.lidar_cfg.get("sensor_translation", [0.0, 0.0, 0.05]),
@@ -369,9 +369,7 @@ class HoverEnv(
         self._init_lidar_state()
 
         # 配置激光雷达参数
-        self.lidar_hbeams = int(self.lidar_cfg.get("horizontal_line_num", 36))
-        self.lidar_vbeams = int(self.lidar_cfg.get("vertical_line_num", 4))
-        self.lidar_range = float(self.lidar_cfg.get("range", 4.0))
+        self.lidar_task_range_m = float(self.lidar_cfg.get("range", 4.0))
         self.lidar_update_frequency_hz = float(
             self.lidar_cfg.get("update_frequency_hz", 10.0)
         )
@@ -384,9 +382,6 @@ class HoverEnv(
 
         # 配置激光雷达表示参数
         lidar_rep_cfg = env_cfg.get("lidar_representation", {})
-        self.use_sector_representation = bool(
-            lidar_rep_cfg.get("use_sector_representation", True)
-        )
         self.sector_az_bins = int(lidar_rep_cfg.get("sector_az_bins", 80))
         self.sector_el_bins = int(lidar_rep_cfg.get("sector_el_bins", 40))
         self.lidar_sector_dim = self.sector_az_bins * self.sector_el_bins
@@ -395,10 +390,11 @@ class HoverEnv(
         self.distance_cap_m = float(lidar_rep_cfg.get("distance_cap_m", 10.0))
         self.unknown_base = float(lidar_rep_cfg.get("unknown_base", 20.0))
         self.no_hit_threshold = float(lidar_rep_cfg.get("no_hit_threshold", 999.0))
+        self.lidar_env_chunk_size = max(1, int(lidar_rep_cfg.get("env_chunk_size", 256)))
         self.history_sample_interval = max(
             1, int(round((1.0 / self.history_hz) / self.dt))
         )
-        self.lidar_num_rays = max(1, self.lidar_hbeams * self.lidar_vbeams)
+        self.lidar_num_rays = 0
         # 初始化激光雷达历史变量
         self._lidar_hist_ranges = None
         self._lidar_hist_sensor_pos = None
@@ -418,21 +414,12 @@ class HoverEnv(
         self.num_dynamic_obstacles = getattr(self, "num_dynamic_obstacles", 0)
 
         # 设置观测和动作规格
-        if self.use_sector_representation:
-            self.observation_spec = ObsSpec(
-                num_envs=self.num_envs,
-                lidar_sector_dim=self.lidar_sector_dim,
-                dyn_obs_max_count=self.dyn_obs_max_count,
-                device=str(self.device),
-            )
-        else:
-            self.observation_spec = ObsSpec(
-                num_envs=self.num_envs,
-                lidar_hbeams=self.lidar_hbeams,
-                lidar_vbeams=self.lidar_vbeams,
-                dyn_obs_max_count=self.dyn_obs_max_count,
-                device=str(self.device),
-            )
+        self.observation_spec = ObsSpec(
+            num_envs=self.num_envs,
+            lidar_sector_dim=self.lidar_sector_dim,
+            dyn_obs_max_count=self.dyn_obs_max_count,
+            device=str(self.device),
+        )
         self.action_spec = ActionSpec(
             num_envs=self.num_envs, action_dim=self.num_actions
         )
