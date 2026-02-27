@@ -77,8 +77,17 @@ def main():
     policy = PPO(ppo_cfg, adapter.observation_spec, adapter.action_spec, device=device)
     runner = OnPolicyRunner(adapter, policy, runner_cfg)
 
-    info = runner.learn()
-    print("learn() metrics:", info)
+    # Inference API
+    with torch.no_grad():
+        obs = adapter.reset()
+        policy.eval()
+        _ = policy.act(obs, deterministic=False)
+
+    # Training API
+    policy.train()
+    batch = runner.collect()
+    info = policy.update(batch)
+    print("update() metrics:", info)
 
 
 if __name__ == "__main__":

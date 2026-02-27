@@ -10,6 +10,10 @@
 - `RolloutStorage` for on-policy trajectories.
 - Vendored `tensordict` and `torchrl` support under `vendor/`.
 - `isaac-training`-style strict batch contract: training data must always include full `next` subtree.
+- Explicit policy API:
+  - `forward(td)` for one-pass inference on a TensorDict.
+  - `act(obs_td, deterministic=False)` for rollout/eval action generation.
+  - `update(batch_td)` for PPO parameter updates.
 
 ## Install
 
@@ -50,7 +54,15 @@ python -m point_rl.examples.train_minimal
 from point_rl import PPO, PPOConfig, OnPolicyRunner, RunnerConfig
 ```
 
-See `examples/train_minimal.py` for a fully runnable example without simulator dependencies.
+See `examples/train_minimal.py` for a runnable `act()` + `update()` loop without simulator dependencies.
+
+### PPOConfig highlights
+
+- `action_distribution`: `"beta"` (default) or `"gaussian"` (bounded to `[0,1]`).
+- `obs_normalization`: online observation normalization (default `True`).
+- `clip_param`, `learning_rate`, `value_loss_coef`, `entropy_coef`
+- `num_learning_epochs`, `num_mini_batches`
+- `use_clipped_value_loss`, `normalize_advantage_per_mini_batch`
 
 ## Public API
 

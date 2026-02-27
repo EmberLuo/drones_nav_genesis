@@ -89,7 +89,8 @@ class RewardMixin:
     def _reward_vel(self):
         v_max = self.reward_cfg.get("v_max", 10.0)
         speed = torch.norm(self.base_lin_vel, dim=1)
-        excess = torch.clamp(speed - v_max, min=0.0)
+        # Clamp excess to prevent exp() from overflowing
+        excess = torch.clamp(speed - v_max, min=0.0, max=10.0)
         return -torch.exp(excess) + 1.0
 
     def _reward_thrust(self):

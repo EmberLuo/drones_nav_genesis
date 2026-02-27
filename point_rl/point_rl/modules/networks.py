@@ -17,6 +17,21 @@ class BetaActor(nn.Module):
         return alpha, beta
 
 
+class GaussianActor(nn.Module):
+    def __init__(self, action_dim: int, init_std: float = 1.0) -> None:
+        super().__init__()
+        self.mean_layer = nn.LazyLinear(action_dim)
+        self.log_std_layer = nn.LazyLinear(action_dim)
+        self._init_log_std = float(torch.log(torch.tensor(init_std)).item())
+
+    def forward(self, features: torch.Tensor):
+        mean = self.mean_layer(features)
+        log_std = self.log_std_layer(features) + self._init_log_std
+        log_std = torch.clamp(log_std, min=-5.0, max=2.0)
+        std = torch.exp(log_std)
+        return mean, std
+
+
 def make_lidar_vector_encoder() -> nn.Module:
     # Exteroceptive lidar vector encoder: 3200 -> 128 -> 64 -> 64
     return nn.Sequential(

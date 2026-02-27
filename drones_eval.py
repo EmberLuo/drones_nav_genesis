@@ -60,10 +60,10 @@ def find_latest_checkpoint(log_dir: Path) -> int:
 
 
 def get_deterministic_action(policy, obs_td):
-    """获取确定性动作（使用 Beta 分布的均值）。"""
-    # 运行策略获取动作分布参数
+    """获取确定性动作（由策略分布的确定性模式输出）。"""
+    policy.eval()
     with torch.no_grad():
-        td = policy(obs_td.clone())
+        td = policy.act(obs_td.clone(), deterministic=True)
     # 返回归一化动作（已经在 [0,1] 范围内）
     return td["agents", "action"]
 

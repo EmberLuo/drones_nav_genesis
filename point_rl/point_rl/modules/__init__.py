@@ -1,5 +1,4 @@
-from .distributions import IndependentBeta
-from .networks import BetaActor
+from .distributions import IndependentBeta, IndependentBoundedNormal
+from .networks import BetaActor, GaussianActor
 
-__all__ = ["IndependentBeta", "BetaActor"]
-
+__all__ = ["IndependentBeta", "IndependentBoundedNormal", "BetaActor", "GaussianActor"]

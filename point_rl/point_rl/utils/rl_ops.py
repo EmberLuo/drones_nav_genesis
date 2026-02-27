@@ -55,6 +55,47 @@ class ValueNorm(nn.Module):
         return input_vector * torch.sqrt(var) + mean
 
 
+class EmpiricalNormalization(nn.Module):
+    """Online mean-variance normalization over leading batch dimensions."""
+
+    def __init__(self, input_shape: Union[int, Iterable], epsilon=1e-5) -> None:
+        super().__init__()
+        self.input_shape = (
+            torch.Size(input_shape) if isinstance(input_shape, Iterable) else torch.Size((input_shape,))
+        )
+        self.epsilon = float(epsilon)
+        self.register_buffer("count", torch.tensor(0.0))
+        self.register_buffer("mean", torch.zeros(self.input_shape))
+        self.register_buffer("var", torch.ones(self.input_shape))
+
+    @torch.no_grad()
+    def update(self, x: torch.Tensor):
+        assert x.shape[-len(self.input_shape) :] == self.input_shape
+        dims = tuple(range(x.dim() - len(self.input_shape)))
+        batch_count = x.numel() / self.mean.numel()
+        if batch_count == 0:
+            return
+        batch_mean = x.mean(dim=dims)
+        batch_var = x.var(dim=dims, unbiased=False)
+        batch_count = torch.tensor(batch_count, device=x.device, dtype=x.dtype)
+
+        delta = batch_mean - self.mean
+        tot_count = self.count + batch_count
+        new_mean = self.mean + delta * batch_count / tot_count.clamp(min=1.0)
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        m2 = m_a + m_b + delta.pow(2) * self.count * batch_count / tot_count.clamp(min=1.0)
+        new_var = m2 / tot_count.clamp(min=1.0)
+
+        self.mean.copy_(new_mean)
+        self.var.copy_(new_var.clamp(min=self.epsilon))
+        self.count.copy_(tot_count)
+
+    def forward(self, x: torch.Tensor):
+        assert x.shape[-len(self.input_shape) :] == self.input_shape
+        return (x - self.mean) / torch.sqrt(self.var.clamp(min=self.epsilon))
+
+
 class GAE(nn.Module):
     def __init__(self, gamma: float, lmbda: float):
         super().__init__()

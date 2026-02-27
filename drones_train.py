@@ -115,7 +115,7 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
 
 def main():
     envkey = {
-        "waypoint_passing": "s3_env_config",
+        "waypoint_passing": "s2_env_config",
     }
     trainkey = {
         "waypoint_passing": "s2_train_config",
@@ -125,7 +125,7 @@ def main():
     parser.add_argument("-e", "--exp_name", type=str, default="waypoint_passing")
     parser.add_argument("-v", "--vis", action="store_true", default=False)
     parser.add_argument("-B", "--num_envs", type=int, default=1024)
-    parser.add_argument("--max_iterations", type=int, default=3000)
+    parser.add_argument("--max_iterations", type=int, default=2000)
     parser.add_argument(
         "--resume_ckpt",
         type=str,

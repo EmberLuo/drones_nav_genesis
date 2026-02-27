@@ -121,9 +121,10 @@ class OnPolicyRunner:
     def collect(self):
         self.storage.clear()
         obs = self._last_obs
+        self.policy.train()
         for _ in range(self.cfg.num_steps_per_env):
             with torch.no_grad():
-                td = self.policy(obs.clone())
+                td = self.policy.act(obs.clone(), deterministic=False)
                 env_out = self.env.step(td)
 
             transition = td.detach()
@@ -153,7 +154,8 @@ class OnPolicyRunner:
         collection_time = time.time() - start
 
         start = time.time()
-        info = self.policy.train(batch)
+        self.policy.train()
+        info = self.policy.update(batch)
         learn_time = time.time() - start
         self._assert_finite_train_info(info)
 
@@ -181,6 +183,7 @@ class OnPolicyRunner:
 
         # Policy info
         actor_loss = info.get("actor_loss", 0.0)
+        surrogate_loss = info.get("surrogate_loss", actor_loss)
         critic_loss = info.get("critic_loss", 0.0)
         entropy = info.get("entropy", 0.0)
         feature_grad_norm = info.get("feature_grad_norm", 0.0)
@@ -189,6 +192,7 @@ class OnPolicyRunner:
         skipped_update = info.get("skipped_update", 0.0)
 
         log_parts.append(f"{'Policy loss:':>{pad}} {actor_loss:.4f}")
+        log_parts.append(f"{'Surrogate loss:':>{pad}} {surrogate_loss:.4f}")
         log_parts.append(f"{'Value function loss:':>{pad}} {critic_loss:.4f}")
         log_parts.append(f"{'Entropy:':>{pad}} {entropy:.4f}")
         log_parts.append(f"{'Feature grad norm:':>{pad}} {feature_grad_norm:.4f}")
@@ -227,6 +231,7 @@ class OnPolicyRunner:
         if self._tb_writer is not None:
             step = self._iter
             self._tb_writer.add_scalar("Loss/actor", float(actor_loss), step)
+            self._tb_writer.add_scalar("Loss/surrogate", float(surrogate_loss), step)
             self._tb_writer.add_scalar("Loss/critic", float(critic_loss), step)
             self._tb_writer.add_scalar("Loss/entropy", float(entropy), step)
             self._tb_writer.add_scalar("Loss/skipped_update", float(skipped_update), step)
@@ -251,17 +256,12 @@ class OnPolicyRunner:
             os.makedirs(dirpath, exist_ok=True)
         ckpt = {
             "policy_state_dict": self.policy.state_dict(),
+            "optimizer_state_dict": self.policy.optimizer.state_dict(),
             "iteration": self._iter,
+            "policy_api_version": getattr(self.policy, "policy_api_version", None),
         }
         if hasattr(self.policy, "arch_version"):
             ckpt["arch_version"] = self.policy.arch_version
-        # Backward-compatible optimizer checkpointing.
-        if hasattr(self.policy, "feature_extractor_optim"):
-            ckpt["feature_extractor_optim_state_dict"] = self.policy.feature_extractor_optim.state_dict()
-        if hasattr(self.policy, "actor_optim"):
-            ckpt["actor_optim_state_dict"] = self.policy.actor_optim.state_dict()
-        if hasattr(self.policy, "critic_optim"):
-            ckpt["critic_optim_state_dict"] = self.policy.critic_optim.state_dict()
         torch.save(
             ckpt,
             path,
@@ -269,20 +269,23 @@ class OnPolicyRunner:
 
     def load(self, path: str):
         ckpt = torch.load(path, map_location=self.cfg.device)
+        expected_api = getattr(self.policy, "policy_api_version", None)
+        ckpt_api = ckpt.get("policy_api_version", None)
         expected_arch = getattr(self.policy, "arch_version", None)
         ckpt_arch = ckpt.get("arch_version", None)
+        if expected_api is not None and ckpt_api != expected_api:
+            raise RuntimeError(
+                f"Checkpoint policy_api_version mismatch: expected {expected_api}, got {ckpt_api}. "
+                "Legacy checkpoints are not supported by the current policy API; retraining is required."
+            )
         if expected_arch is not None and ckpt_arch != expected_arch:
             raise RuntimeError(
                 f"Checkpoint arch_version mismatch: expected {expected_arch}, got {ckpt_arch}. "
                 "Legacy checkpoints are not supported by the current network; retraining is required."
             )
         self.policy.load_state_dict(ckpt["policy_state_dict"])
-        if "feature_extractor_optim_state_dict" in ckpt and hasattr(self.policy, "feature_extractor_optim"):
-            self.policy.feature_extractor_optim.load_state_dict(ckpt["feature_extractor_optim_state_dict"])
-        if "actor_optim_state_dict" in ckpt and hasattr(self.policy, "actor_optim"):
-            self.policy.actor_optim.load_state_dict(ckpt["actor_optim_state_dict"])
-        if "critic_optim_state_dict" in ckpt and hasattr(self.policy, "critic_optim"):
-            self.policy.critic_optim.load_state_dict(ckpt["critic_optim_state_dict"])
+        if "optimizer_state_dict" in ckpt and hasattr(self.policy, "optimizer"):
+            self.policy.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         self._iter = ckpt.get("iteration", 0)
 
     def close(self):
