@@ -1,26 +1,44 @@
 import torch
 import genesis as gs
-from genesis.utils.geom import quat_to_R
+from genesis.utils.geom import (
+    quat_to_R,
+    quat_to_xyz,
+    inv_quat,
+    transform_quat_by_quat,
+    xyz_to_quat,
+)
 
 
 class RewardMixin:
-    def _height_for_penalty(self) -> torch.Tensor:
-        """Return height in configured reference frame for z-penalty."""
-        mode = str(self.reward_cfg.get("height_reference", "world")).lower()
-        height_world = self.base_pos[:, 2]
-
-        if mode in ("target", "goal", "command"):
-            return height_world - self.commands[:, 2]
-        if mode in ("episode_start", "relative_episode_start", "spawn"):
-            return height_world - self.episode_start_pos[:, 2]
-        if mode in ("init_state", "base_init", "relative_init"):
-            return height_world - self.base_init_pos[2]
-        return height_world
-
-    def _reward_target(self):
+    def _reward_target_progress(self):
         last_dist = torch.norm(self.last_rel_pos, dim=1)
         curr_dist = torch.norm(self.rel_pos, dim=1)
         return last_dist - curr_dist
+
+    def _reward_target_distance(self):
+        target_rew = torch.square(self.last_rel_pos) - torch.square(self.rel_pos)
+        return torch.sum(target_rew, dim=1)
+
+    def _reward_line_deviation(self):
+        """Penalize lateral deviation from the respawn->goal line segment."""
+        tol = float(self.reward_cfg.get("line_deviation_tolerance", 0.1))
+
+        start = self.episode_start_pos
+        goal = self.commands
+        pos = self.base_pos
+
+        line = goal - start
+        line_len_sq = torch.sum(line * line, dim=1).clamp(min=1e-8)
+        start_to_pos = pos - start
+
+        # Projection coefficient on the start->goal segment.
+        t = torch.sum(start_to_pos * line, dim=1) / line_len_sq
+        t = torch.clamp(t, 0.0, 1.0)
+
+        closest = start + t.unsqueeze(1) * line
+        line_dist = torch.norm(pos - closest, dim=1)
+        dist_excess = torch.clamp(line_dist - tol, min=0.0)
+        return torch.square(dist_excess)
 
     def _reward_smooth(self):
         """Smoothness reward combining bodyrate penalty and action difference.
@@ -46,6 +64,16 @@ class RewardMixin:
         vel_dir = vel / vel_norm                                      # [N, 3]
         return (body_x * vel_dir).sum(dim=1)                          # [N]
 
+    def _reward_upright(self):
+        # Remove yaw to make the reward insensitive to heading.
+        yaw = quat_to_xyz(self.base_quat)[..., 2:3]
+        zeros = torch.zeros_like(yaw)
+        yaw_quat = xyz_to_quat(torch.cat([zeros, zeros, yaw], dim=-1))
+        root_quat_local = transform_quat_by_quat(self.base_quat, inv_quat(yaw_quat))
+        rotmat_local = quat_to_R(root_quat_local)
+        norm_vec = rotmat_local[:, :, 2]
+        return norm_vec[:, 2]
+
     def _reward_angular(self):
         return torch.norm(self.base_ang_vel / 3.14159, dim=1)
 
@@ -53,6 +81,18 @@ class RewardMixin:
         crash_rew = torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_float)
         crash_rew[self.crash_condition] = 1
         return crash_rew
+
+    def _reward_ang_vel_termination(self):
+        ang_vel_violation = None
+        if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):
+            ang_vel_violation = self.termination_reasons.get("ang_vel_violation", None)
+
+        if ang_vel_violation is None:
+            return torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_float)
+
+        rew = torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_float)
+        rew[ang_vel_violation] = 1
+        return rew
 
     def _min_static_obstacle_distance(self) -> torch.Tensor:
         if hasattr(self, "_get_lidar_min_distance_m"):
@@ -103,9 +143,16 @@ class RewardMixin:
 
     def _reward_height_penalty(self):
         height_range = self.reward_cfg.get("height_range", [0.2, 4.0])
-        min_height = float(self.reward_cfg.get("z_min", height_range[0]))
-        max_height = float(self.reward_cfg.get("z_max", height_range[1]))
-        height = self._height_for_penalty()
-        high_term = torch.clamp(height - max_height, min=0.0)
-        low_term = torch.clamp(min_height - height, min=0.0)
-        return torch.maximum(high_term, low_term)
+        min_height = float(height_range[0])
+        max_height = float(height_range[1])
+        # Penalty is computed in world frame with no extra dead-zone.
+        height = self.base_pos[:, 2]
+        penalty = torch.zeros_like(height)
+
+        high_mask = height > max_height
+        penalty[high_mask] = torch.square(height[high_mask] - max_height)
+
+        low_mask = height < min_height
+        penalty[low_mask] = torch.square(min_height - height[low_mask])
+
+        return penalty

@@ -56,6 +56,7 @@ class HoverEnv(
         self.scene_cfg = env_cfg["scene"]  # 场景配置
         self.termination_cfg = env_cfg["termination"]  # 终止条件配置
         self.init_state_cfg = env_cfg["init_state"]  # 初始状态配置
+        self.random_attitude_cfg = self.init_state_cfg.get("random_attitude", {})
         self.obstacle_cfg = env_cfg["obstacles"]  # 障碍物配置
         self.static_obs_cfg = self.obstacle_cfg["static"]  # 静态障碍物配置
         self.dynamic_obs_cfg = self.obstacle_cfg["dynamic"]  # 动态障碍物配置
@@ -109,6 +110,7 @@ class HoverEnv(
             self.init_state_cfg["base_quat"], device=self.device, dtype=gs.tc_float
         )
         self.inv_base_init_quat = inv_quat(self.base_init_quat)
+        self.enable_random_attitude = bool(self.random_attitude_cfg.get("enable", False))
 
         # 设置静态障碍物参数
         self.enable_static_obstacles = bool(self.static_obs_cfg.get("enable", True))
@@ -284,10 +286,15 @@ class HoverEnv(
             * float(self.action_cfg.get("rpm_gain", 4.71))
         )
 
-        # 初始化奖励函数和剧集总和
-        self.reward_functions, self.episode_sums = {}, {}
-        for name in self.reward_scales:
-            self.reward_scales[name] *= self.dt
+        # 初始化奖励函数和剧集总和（过滤掉零权重奖励项）
+        reward_scale_eps = 1e-12
+        raw_reward_scales = dict(self.reward_scales)
+        self.reward_scales, self.reward_functions, self.episode_sums = {}, {}, {}
+        for name, scale in raw_reward_scales.items():
+            scaled = float(scale) * self.dt
+            if abs(scaled) <= reward_scale_eps:
+                continue
+            self.reward_scales[name] = scaled
             self.reward_functions[name] = getattr(self, "_reward_" + name)
             self.episode_sums[name] = torch.zeros(
                 (self.num_envs,), device=self.device, dtype=gs.tc_float
@@ -427,6 +434,59 @@ class HoverEnv(
     def step(self, action_td: TensorDict) -> TensorDict:
         return self._step_pipeline(action_td)
 
+    def _sample_initial_quat(self, n: int) -> torch.Tensor:
+        if n <= 0:
+            return torch.zeros((0, 4), device=self.device, dtype=gs.tc_float)
+
+        if not self.enable_random_attitude:
+            return self.base_init_quat.view(1, 4).repeat(n, 1)
+
+        def _range_deg(name: str, default):
+            rng = self.random_attitude_cfg.get(name, default)
+            if not isinstance(rng, (list, tuple)) or len(rng) != 2:
+                raise ValueError(
+                    f"init_state.random_attitude.{name} must be [min,max], got {rng!r}"
+                )
+            lo, hi = float(rng[0]), float(rng[1])
+            if lo > hi:
+                raise ValueError(
+                    f"init_state.random_attitude.{name} requires min<=max, got {rng!r}"
+                )
+            return lo, hi
+
+        roll_lo, roll_hi = _range_deg("roll_deg_range", [-20.0, 20.0])
+        pitch_lo, pitch_hi = _range_deg("pitch_deg_range", [-20.0, 20.0])
+        yaw_lo, yaw_hi = _range_deg("yaw_deg_range", [-180.0, 180.0])
+
+        roll = torch.empty((n,), device=self.device, dtype=gs.tc_float).uniform_(roll_lo, roll_hi)
+        pitch = torch.empty((n,), device=self.device, dtype=gs.tc_float).uniform_(pitch_lo, pitch_hi)
+        yaw = torch.empty((n,), device=self.device, dtype=gs.tc_float).uniform_(yaw_lo, yaw_hi)
+
+        half = 0.5 * (torch.pi / 180.0)
+        roll = roll * half
+        pitch = pitch * half
+        yaw = yaw * half
+
+        cr = torch.cos(roll)
+        sr = torch.sin(roll)
+        cp = torch.cos(pitch)
+        sp = torch.sin(pitch)
+        cy = torch.cos(yaw)
+        sy = torch.sin(yaw)
+
+        # Quaternion order: [w, x, y, z].
+        quat = torch.stack(
+            [
+                cr * cp * cy + sr * sp * sy,
+                sr * cp * cy - cr * sp * sy,
+                cr * sp * cy + sr * cp * sy,
+                cr * cp * sy - sr * sp * cy,
+            ],
+            dim=1,
+        )
+        quat = quat / quat.norm(dim=1, keepdim=True).clamp(min=1e-8)
+        return quat.to(dtype=gs.tc_float)
+
     def reset_idx(self, envs_idx):
         # 如果传入的环境索引列表为空，则直接返回
         if len(envs_idx) == 0:
@@ -438,8 +498,9 @@ class HoverEnv(
         self.base_pos[envs_idx] = respawn_pos
         self.last_base_pos[envs_idx] = respawn_pos
         self.episode_start_pos[envs_idx] = respawn_pos
-        # 更新四元数状态为初始四元数
-        self.base_quat[envs_idx] = self.base_init_quat.reshape(1, -1)
+        # 更新四元数状态：默认初始姿态；可选随机初始姿态
+        reset_quat = self._sample_initial_quat(len(envs_idx))
+        self.base_quat[envs_idx] = reset_quat
 
         # 设置无人机位置和姿态，并将速度置零
         self.drone.set_pos(
@@ -477,8 +538,11 @@ class HoverEnv(
         ).item()
         self.nonfinite_control_count[envs_idx] = 0.0
 
-        # 重新采样命令
-        self._resample_commands(envs_idx)
+        # 重置时显式初始化当前/下一目标，避免首帧使用历史 next_commands。
+        curr_goals = self._sample_goal_uniform(len(envs_idx))
+        next_goals = self._sample_goal_uniform(len(envs_idx))
+        self.commands[envs_idx, :3] = curr_goals
+        self.next_commands[envs_idx, :3] = next_goals
 
         # 更新相对位置状态
         self.rel_pos = self.commands - self.base_pos

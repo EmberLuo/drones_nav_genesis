@@ -8,7 +8,7 @@ env_cfg:
 
   episode:
     length_s: 15.0
-    at_target_threshold: 0.8
+    at_target_threshold: 0.5
     respawn_mode: outer_ring
     respawn_margin: 0.5
     respawn_max_attempts: 64
@@ -19,12 +19,15 @@ env_cfg:
     base_quat: [1.0, 0.0, 0.0, 0.0]
 
   termination:
-    roll_deg: 70
-    pitch_deg: 70
+    roll_deg: 180
+    pitch_deg: 180
+    attitude_as_crash: true
+    rel_z_high_as_crash: true
+    ang_vel_term_enable: false
     min_height: 0.1
-    max_rel_x: 8.0
-    max_rel_y: 8.0
-    max_rel_z: 4.0
+    max_rel_x: 3.0
+    max_rel_y: 3.0
+    max_rel_z: 2.0
 
   action:
     num_actions: 4
@@ -134,22 +137,24 @@ env_cfg:
       dynamic_margin_scale: 0.8
 
   reward:
-    height_reference: target
-    height_range: [0.2, 4.0]
-    z_min: 0.2
-    z_max: 4.0
-    esdf_k: 2.0
-    esdf_lambda: 1.0
-    v_max: 10.0
+    height_range: [0.05, 4.0]           # world-z安全区间(米)，用于height_penalty
+    line_deviation_tolerance: 0.1      # 到重生点->目标点连线的免罚带宽(米)
+    esdf_k: 2.0                        # safety指数衰减斜率参数(仅safety启用时生效)
+    esdf_lambda: 1.0                   # safety幅值系数(仅safety启用时生效)
+    v_max: 10.0                        # vel速度阈值(仅vel启用时生效)
     reward_scales:
-      target: 200.0
-      smooth: -0.1
-      safety: 0.0
-      vel: 0.0
-      height_penalty: -2.0
-      yaw: 0.01
-      crash: -10.0
-      thrust: -0.1
+      target_progress: 0.0            # (+): 前后两步到目标距离之差
+      target_distance: 200.0          # (+): 前后两步距离平方差
+      upright: 0.1                    # (+): 去航向后的机体竖直度奖励[-1,1]
+      angular: -0.1                   # (-): 角速度惩罚
+      # line_deviation: -1.0            # (-): 偏离重生点->目标点连线距离(非负)
+      smooth: -1.0                    # (-): 角速度+动作变化(非负)
+      safety: 0.0                     # (+): 障碍安全项(非负，越安全越大)
+      vel: 0.0                        # (+): 超速项返回<=0，惩罚超速应给正权重
+      height_penalty: -2.0            # (-): world-z越界项(非负)
+      yaw: 0.01                       # (+): 机体x轴与速度方向点积[-1,1]
+      crash: -200.0                    # (-): 碰撞指示项{0,1}
+      thrust: -0.1                    # (-): 推力偏离悬停点(非负)
 
   command:
     num_commands: 3

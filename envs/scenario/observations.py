@@ -29,7 +29,7 @@ class ObsSpec:
         return TensorDict(
             {
                 ("agents", "observation", "state"): torch.zeros(
-                    self.num_envs, 14, dtype=torch.float32, device=target_device
+                    self.num_envs, 20, dtype=torch.float32, device=target_device
                 ),
                 ("agents", "observation", "lidar"): lidar_zeros,
                 ("agents", "observation", "dynamic_obstacle"): torch.zeros(
@@ -90,15 +90,17 @@ class ObservationMixin:
         # Rows are goal-frame basis vectors represented in world frame.
         return torch.stack([x_axis, y_axis, z_axis], dim=1)
 
-    def _build_state_obs_14(self) -> torch.Tensor:
-        """14-D proprioceptive state matching the paper's observation space.
+    def _build_state_obs_20(self) -> torch.Tensor:
+        """20-D state observation.
 
-        Components (total 14):
+        Components (total 20):
           goal_dir_xy (2): normalised XY direction to goal
           vel_body    (3): ego-centric velocity in body frame, scaled
           quat        (4): body attitude quaternion
           z_norm      (1): height normalised by state_z_norm
           last_act    (4): last taken action (throttle + bodyrates), in [-1,1]
+          rel_pos     (3): clipped relative position to current goal in world frame
+          next_rel_pos(3): clipped relative position to next goal in world frame
         """
         # 1. Normalised XY direction to goal (2D)
         rel_pos_xy = self.rel_pos[:, :2]
@@ -120,11 +122,24 @@ class ObservationMixin:
         # 5. Last taken action (4D, in [-1, 1])
         last_act = self.last_actions                                   # [N, 4]
 
-        state_obs = torch.cat(
+        state_obs_14 = torch.cat(
             [goal_dir_xy, vel_body_scaled, quat, z_norm, last_act],
             dim=1,
         )  # [N, 14]
-        return state_obs
+
+        rel_xy_scale = 1.0 / max(float(self.state_xy_norm), 1e-6)
+        rel_pos_ext = torch.cat(
+            [
+                self.rel_pos[:, 0:2] * rel_xy_scale,
+                self.rel_pos[:, 2:3],
+                self.next_rel_pos[:, 0:2] * rel_xy_scale,
+                self.next_rel_pos[:, 2:3],
+            ],
+            dim=1,
+        )  # [N, 6]
+        rel_pos_ext = torch.clamp(rel_pos_ext, -1.0, 1.0)
+
+        return torch.cat([state_obs_14, rel_pos_ext], dim=1)  # [N, 20]
 
     def _build_dynobs_obs(self) -> torch.Tensor:
         n_d = int(getattr(self, "dyn_obs_max_count", 0))
@@ -171,7 +186,7 @@ class ObservationMixin:
 
     def _build_obs_tensordict(self) -> TensorDict:
         lidar_obs = self._get_lidar_sector_features()
-        state_obs = self._build_state_obs_14()
+        state_obs = self._build_state_obs_20()
         dyn_obs = self._build_dynobs_obs()
 
         return TensorDict(
@@ -186,7 +201,7 @@ class ObservationMixin:
     def _validate_step_tensordict(self, td: TensorDict, n_envs: int):
         lidar_shape = (n_envs, self.lidar_sector_dim)
         required_keys = {
-            ("next", "agents", "observation", "state"): (n_envs, 14),
+            ("next", "agents", "observation", "state"): (n_envs, 20),
             ("next", "agents", "observation", "lidar"): lidar_shape,
             ("next", "agents", "observation", "dynamic_obstacle"): (n_envs, self.dyn_obs_max_count, 9),
             ("next", "agents", "reward"): (n_envs, 1),

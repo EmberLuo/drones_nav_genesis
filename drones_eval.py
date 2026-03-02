@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 from tensordict import TensorDict
 from envs.hover_env import HoverEnv
-from point_rl.adapters import TorchRLEnvAdapter
+from point_rl.point_rl.adapters import TorchRLEnvAdapter
 
 import genesis as gs
 from utils.rl_builder import build_policy_and_runner
@@ -85,6 +85,27 @@ def build_action_td(action: torch.Tensor, num_envs: int, device: str = "cuda:0")
     return TensorDict({
         ("agents", "action"): action.expand(num_envs, -1).to(device),
     }, batch_size=num_envs)
+
+
+def get_termination_reasons(env, env_id: int = 0) -> list[str]:
+    """Collect active termination reason keys for one environment index."""
+    reasons = getattr(env, "termination_reasons", None)
+    if not isinstance(reasons, dict):
+        return []
+
+    active = []
+    for key, value in reasons.items():
+        if not torch.is_tensor(value) or value.dtype != torch.bool:
+            continue
+        if value.ndim == 0:
+            is_active = bool(value.item())
+        else:
+            if value.shape[0] <= env_id:
+                continue
+            is_active = bool(value[env_id].item())
+        if is_active:
+            active.append(key)
+    return active
 
 
 def main():
@@ -171,9 +192,16 @@ def main():
                     truncated = transition["next", "truncated"].item()
 
                     if terminated:
-                        print(f"Episode {episode_count}: crashed at step {step_count}")
+                        reasons = get_termination_reasons(env, env_id=0)
+                        reasons_text = ", ".join(reasons) if reasons else "unknown"
+                        print(
+                            f"Episode {episode_count}: terminated at step {step_count} "
+                            f"(reasons: {reasons_text})"
+                        )
+                    elif truncated:
+                        print(f"Episode {episode_count}: truncated (timeout) at step {step_count}")
                     else:
-                        print(f"Episode {episode_count}: timeout at step {step_count}")
+                        print(f"Episode {episode_count}: done at step {step_count}")
                     break
 
                 step_count += 1

@@ -4,6 +4,35 @@ from envs.scenario.utils import gs_rand_float  # noqa: F401 (re-exported for bac
 
 
 class GoalRespawnMixin:
+    def _sample_goal_uniform(self, n_envs: int) -> torch.Tensor:
+        """Sample goals with the legacy uniform policy from command ranges.
+
+        This is the active production path (a3b2fd7 semantics).
+        """
+        if n_envs <= 0:
+            return torch.zeros((0, 3), device=self.device, dtype=torch.float32)
+
+        positions = torch.zeros((n_envs, 3), device=self.device, dtype=torch.float32)
+        positions[:, 0] = gs_rand_float(
+            self.command_cfg["pos_x_range"][0],
+            self.command_cfg["pos_x_range"][1],
+            (n_envs,),
+            self.device,
+        )
+        positions[:, 1] = gs_rand_float(
+            self.command_cfg["pos_y_range"][0],
+            self.command_cfg["pos_y_range"][1],
+            (n_envs,),
+            self.device,
+        )
+        positions[:, 2] = gs_rand_float(
+            self.command_cfg["pos_z_range"][0],
+            self.command_cfg["pos_z_range"][1],
+            (n_envs,),
+            self.device,
+        )
+        return positions
+
     def _sample_respawn_outside_obstacle_region(self, envs_idx: torch.Tensor) -> torch.Tensor:
         """Sample respawn positions outside obstacle region but inside termination bounds."""
         n = len(envs_idx)
@@ -95,17 +124,14 @@ class GoalRespawnMixin:
             return
 
         self.commands[envs_idx] = self.next_commands[envs_idx]
-        next_pos = self._sample_goal_avoiding_obstacles(
-            len(envs_idx),
-            self.command_cfg["pos_x_range"],
-            self.command_cfg["pos_y_range"],
-            self.command_cfg["pos_z_range"],
-        )
+        next_pos = self._sample_goal_uniform(len(envs_idx))
         self.next_commands[envs_idx, 0] = next_pos[:, 0]
         self.next_commands[envs_idx, 1] = next_pos[:, 1]
         self.next_commands[envs_idx, 2] = next_pos[:, 2]
 
     def _sample_goal_avoiding_obstacles(self, n_envs, x_range, y_range, z_range):
+        # Obstacle-aware goal sampling is intentionally kept for future use.
+        # Current production behavior uses `_sample_goal_uniform`.
         positions = torch.zeros(n_envs, 3, device=self.device)
 
         max_attempts = int(self.goal_sample_cfg.get("max_attempts", 20))

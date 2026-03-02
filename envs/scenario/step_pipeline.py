@@ -100,7 +100,12 @@ class StepPipelineMixin:
         self.last_rel_pos = self.commands - self.last_base_pos
 
         self.base_euler = quat_to_xyz(
-            transform_quat_by_quat(torch.ones_like(self.base_quat) * self.inv_base_init_quat, self.base_quat)
+            transform_quat_by_quat(
+                torch.ones_like(self.base_quat) * self.inv_base_init_quat,
+                self.base_quat,
+            ),
+            rpy=True,
+            degrees=True,
         )
 
         envs_idx = self._at_target()

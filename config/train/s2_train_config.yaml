@@ -1,6 +1,6 @@
 algorithm:
   clip_param: 0.1
-  entropy_coef: 0.002
+  entropy_coef: 0.01
   gamma: 0.99
   lam: 0.95
   learning_rate: 0.0001

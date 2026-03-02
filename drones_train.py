@@ -63,7 +63,7 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
         )
     lidar_shape = (num_envs, lidar_vector_dim)
     required_obs_shapes = {
-        ("agents", "observation", "state"): (num_envs, 14),
+        ("agents", "observation", "state"): (num_envs, 20),
         ("agents", "observation", "lidar"): lidar_shape,
         ("agents", "observation", "dynamic_obstacle"): (num_envs, int(env.dyn_obs_max_count), 9),
     }
@@ -78,6 +78,41 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
             raise ValueError(f"Non-finite zeros in observation spec for {'.'.join(key)}.")
 
     strict_finite_monitor = bool(algo_cfg.get("strict_finite_monitor", True))
+
+    # Guard against impossible start states: fixed respawn + goal ranges outside rel termination bounds.
+    respawn_mode = str(getattr(env, "episode_cfg", {}).get("respawn_mode", "outer_ring"))
+    if respawn_mode != "outer_ring":
+        init_x = float(env.base_init_pos[0].item())
+        init_y = float(env.base_init_pos[1].item())
+        init_z = float(env.base_init_pos[2].item())
+        cmd_cfg = getattr(env, "command_cfg", {})
+        term_cfg = getattr(env, "termination_cfg", {})
+
+        x_range = cmd_cfg.get("pos_x_range", [init_x, init_x])
+        y_range = cmd_cfg.get("pos_y_range", [init_y, init_y])
+        z_range = cmd_cfg.get("pos_z_range", [init_z, init_z])
+
+        max_init_rel_x = max(abs(float(x_range[0]) - init_x), abs(float(x_range[1]) - init_x))
+        max_init_rel_y = max(abs(float(y_range[0]) - init_y), abs(float(y_range[1]) - init_y))
+        max_init_rel_z = max(abs(float(z_range[0]) - init_z), abs(float(z_range[1]) - init_z))
+
+        max_rel_x = float(term_cfg.get("max_rel_x", 8.0))
+        max_rel_y = float(term_cfg.get("max_rel_y", 8.0))
+        max_rel_z = float(term_cfg.get("max_rel_z", 2.0))
+
+        viols = []
+        if max_init_rel_x > max_rel_x:
+            viols.append(f"x: init_rel_max={max_init_rel_x:.3f} > max_rel_x={max_rel_x:.3f}")
+        if max_init_rel_y > max_rel_y:
+            viols.append(f"y: init_rel_max={max_init_rel_y:.3f} > max_rel_y={max_rel_y:.3f}")
+        if max_init_rel_z > max_rel_z:
+            viols.append(f"z: init_rel_max={max_init_rel_z:.3f} > max_rel_z={max_rel_z:.3f}")
+        if viols:
+            raise ValueError(
+                "Inconsistent fixed-respawn config: goal command ranges can violate termination bounds at reset. "
+                + "; ".join(viols)
+            )
+
     print(
         "[preflight] "
         f"num_envs={num_envs}, num_steps_per_env={num_steps_per_env}, "
@@ -125,7 +160,7 @@ def main():
     parser.add_argument("-e", "--exp_name", type=str, default="waypoint_passing")
     parser.add_argument("-v", "--vis", action="store_true", default=False)
     parser.add_argument("-B", "--num_envs", type=int, default=1024)
-    parser.add_argument("--max_iterations", type=int, default=2000)
+    parser.add_argument("--max_iterations", type=int, default=3000)
     parser.add_argument(
         "--resume_ckpt",
         type=str,

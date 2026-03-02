@@ -1,0 +1,171 @@
+env_cfg:
+  sim:
+    dt: 0.001
+    substeps: 4
+    constraint_solver: newton
+    enable_collision: false
+    enable_joint_limit: false
+
+  episode:
+    length_s: 12.0
+    at_target_threshold: 0.3
+    respawn_mode: fixed
+    respawn_margin: 0.5
+    respawn_max_attempts: 64
+    respawn_dynamic_clearance: 0.8
+
+  init_state:
+    base_pos: [0.0, 0.0, 1.0]
+    base_quat: [1.0, 0.0, 0.0, 0.0]
+    random_attitude:
+      enable: true
+      roll_deg_range: [-90.0, 90.0]
+      pitch_deg_range: [-90.0, 90.0]
+      yaw_deg_range: [-180.0, 180.0]
+
+  termination:
+    roll_deg: 170
+    pitch_deg: 170
+    attitude_as_crash: false
+    ang_vel_term_enable: true
+    max_roll_rate_term: 12.0   # rad/s
+    max_pitch_rate_term: 12.0  # rad/s
+    max_yaw_rate_term: 8.0     # rad/s
+    min_height: 0.1
+    max_rel_x: 3.0
+    max_rel_y: 3.0
+    max_rel_z: 2.0
+
+  action:
+    num_actions: 4
+    clip_actions: 1.0
+    max_roll_rate: 6.0
+    max_pitch_rate: 6.0
+    max_yaw_rate: 3.0
+    control_hz: 50.0
+    hold_steps: 20
+    simulate_action_latency: true
+    twr_max: 3.5
+    rpm_scale: 14468.429183500699
+    rpm_gain: 4.71
+    pid:
+      roll: {p: 0.1, i: 0.05, d: 0.0001}
+      pitch: {p: 0.1, i: 0.05, d: 0.0001}
+      yaw: {p: 0.1, i: 0.05, d: 0.0001}
+
+  scene:
+    show_target: false
+    show_camera: false
+    max_visualize_fps: 60
+    rendered_envs: 3
+    background_color: [0.9, 0.9, 0.9]
+    plane_color: [0.7, 0.7, 0.7]
+    target_color: [0.3, 0.3, 0.9]
+    drone_color: [1.0, 0.2, 0.2]
+    viewer:
+      camera_pos: [0.0, 7.0, 3.0]
+      camera_lookat: [0.0, 0.0, 2.0]
+      camera_fov: 40
+    camera:
+      res: [1920, 1080]
+      pos: [0.0, 10.0, 3.0]
+      lookat: [0.0, 0.0, 1.5]
+      fov: 30
+
+  obstacles:
+    static:
+      enable: false
+      enable_shared_map: true
+      resample_shared_map_on_reset: true
+      reset_each_iteration: true
+      num_obstacles: 10
+      clear_radius: 1.0
+      clear_margin: 0.2
+      x_range: [-2.7, 2.7]
+      y_range: [-2.7, 2.7]
+      size_min: [0.2, 0.2, 0.4]
+      size_max: [0.8, 0.8, 1.8]
+      spawn_max_attempts: 24
+
+    dynamic:
+      enable: false
+      reset_each_iteration: true
+      num_obstacles: 8
+      obstacles_per_category: 5
+      obs_size_categories: [0.25, 0.50, 0.75, 1.00]
+      obs_height_3d: 1.0
+      obs_height_2d: 5.0
+      obs_z_2d: 2.5
+      spawn_z_range: [0.5, 2.0]
+      clear_extra_margin: 0.5
+      spawn_max_attempts: 50
+      goal_change_threshold: 0.5
+      local_range: [3.0, 3.0, 1.5]
+      vel_update_interval: 2.0
+      vel_range: [0.5, 1.0]
+      collision:
+        obstacle_half_size: 0.3
+        drone_radius: 0.2
+
+  lidar:
+    type: mid360
+    range: 4.0
+    max_range: 30.0
+    update_frequency_hz: 10.0
+    sensor_translation: [0.0, 0.0, 0.05]
+    ground_half_extent: 3.0
+    visualize: true
+    vis_stride: 2
+    max_points: 200
+    point_radius: 0.015
+
+  lidar_representation:
+    sector_az_bins: 80
+    sector_el_bins: 40
+    env_chunk_size: 256
+    history_hz: 10.0
+    history_k: 5
+    distance_cap_m: 10.0
+    unknown_base: 20.0
+    no_hit_threshold: 999.0
+
+  observation:
+    normalization:
+      state_xy_norm: 3.0
+      state_z_norm: 2.0
+      state_vel_scale: 0.1
+      dyn_obs_xy_norm: 3.0
+      dyn_obs_vel_scale: 0.1
+    dynamic_obstacle:
+      max_count: 8
+    goal_sampling:
+      max_attempts: 20
+      safety_margin: 0.5
+      dynamic_margin_scale: 0.8
+
+  reward:
+    height_range: [0.05, 4.0]           # world-z安全区间(米)，用于height_penalty
+    line_deviation_tolerance: 0.1      # 到重生点->目标点连线的免罚带宽(米)
+    esdf_k: 2.0                        # safety指数衰减斜率参数(仅safety启用时生效)
+    esdf_lambda: 1.0                   # safety幅值系数(仅safety启用时生效)
+    v_max: 2.0                         # vel速度阈值(仅vel启用时生效)
+    reward_scales:
+      target_progress: 0.0            # (+): 前后两步到目标距离之差（自稳任务关闭）
+      target_distance: 0.0            # (+): 前后两步距离平方差（自稳任务关闭）
+      upright: 5.0                    # (+): 去航向后的机体竖直度奖励[-1,1]
+      angular: -1.0                   # (-): 角速度惩罚
+      line_deviation: 0.0             # (-): 偏离重生点->目标点连线距离（自稳任务关闭）
+      smooth: -1.0                    # (-): 角速度+动作变化(非负)
+      safety: 0.0                     # (+): 障碍安全项(非负，越安全越大)
+      vel: 0.2                        # (+): 超速项返回<=0，正权重用于惩罚超速
+      height_penalty: -2.0            # (-): world-z越界项(非负)
+      yaw: 0.0                        # (+): 机体x轴与速度方向点积[-1,1]（自稳任务关闭）
+      crash: -1000.0                  # (-): 碰撞指示项{0,1}
+      ang_vel_termination: -1000.0    # (-): 角速度超限终止指示项{0,1}
+      thrust: -0.1                    # (-): 推力偏离悬停点
+
+  command:
+    num_commands: 3
+    pos_x_range: [-1.5, 1.5]
+    pos_y_range: [-1.5, 1.5]
+    pos_z_range: [0.5, 1.5]
