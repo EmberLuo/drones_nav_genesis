@@ -12,6 +12,14 @@ class GoalRespawnMixin:
         if n_envs <= 0:
             return torch.zeros((0, 3), device=self.device, dtype=torch.float32)
 
+        if bool(self.goal_sample_cfg.get("avoid_static_obstacles", False)):
+            return self._sample_goal_avoiding_static_obstacles(
+                n_envs=n_envs,
+                x_range=self.command_cfg["pos_x_range"],
+                y_range=self.command_cfg["pos_y_range"],
+                z_range=self.command_cfg["pos_z_range"],
+            )
+
         positions = torch.zeros((n_envs, 3), device=self.device, dtype=torch.float32)
         positions[:, 0] = gs_rand_float(
             self.command_cfg["pos_x_range"][0],
@@ -31,6 +39,98 @@ class GoalRespawnMixin:
             (n_envs,),
             self.device,
         )
+        return positions
+
+    def _goal_overlaps_active_static_obstacles(self, xy: torch.Tensor, margin: float) -> torch.Tensor:
+        """Return overlap mask for candidate XY points against active static obstacles."""
+        n = xy.shape[0]
+        overlap = torch.zeros((n,), device=self.device, dtype=torch.bool)
+
+        active_idx = getattr(self, "active_static_obstacle_indices", None)
+        if active_idx is None or active_idx.numel() == 0:
+            return overlap
+
+        if not hasattr(self, "_obstacle_positions_env") or self._obstacle_positions_env.shape[0] == 0:
+            return overlap
+
+        centers = self._obstacle_positions_env[active_idx, 0, :2].to(dtype=xy.dtype)  # [M, 2]
+        kinds = self.static_obs_kind_tensor[active_idx]
+
+        cyl_mask = kinds == getattr(self, "STATIC_KIND_CYLINDER", 1)
+        if torch.any(cyl_mask):
+            cyl_centers = centers[cyl_mask]
+            cyl_r = self.static_obs_radius_tensor[active_idx[cyl_mask]].to(dtype=xy.dtype) + float(margin)
+            delta = xy.unsqueeze(1) - cyl_centers.unsqueeze(0)
+            dist_sq = delta[:, :, 0] * delta[:, :, 0] + delta[:, :, 1] * delta[:, :, 1]
+            overlap |= torch.any(dist_sq <= (cyl_r.unsqueeze(0) * cyl_r.unsqueeze(0)), dim=1)
+
+        box_mask = kinds == getattr(self, "STATIC_KIND_BOX", 0)
+        if torch.any(box_mask):
+            box_centers = centers[box_mask]
+            box_half = self.static_obs_box_half_width_tensor[active_idx[box_mask]].to(dtype=xy.dtype) + float(margin)
+            delta = torch.abs(xy.unsqueeze(1) - box_centers.unsqueeze(0))
+            inside = (delta[:, :, 0] <= box_half.unsqueeze(0)) & (delta[:, :, 1] <= box_half.unsqueeze(0))
+            overlap |= torch.any(inside, dim=1)
+
+        return overlap
+
+    def _sample_goal_avoiding_static_obstacles(self, n_envs, x_range, y_range, z_range):
+        positions = torch.zeros((n_envs, 3), device=self.device, dtype=torch.float32)
+        if n_envs <= 0:
+            return positions
+
+        max_attempts = int(self.goal_sample_cfg.get("max_attempts", 40))
+        margin = float(self.goal_sample_cfg.get("safety_margin", 0.3))
+        valid = torch.zeros((n_envs,), device=self.device, dtype=torch.bool)
+
+        for _ in range(max_attempts):
+            invalid = (~valid).nonzero(as_tuple=False).flatten()
+            if invalid.numel() == 0:
+                break
+
+            sample_n = int(invalid.numel())
+            cand = torch.zeros((sample_n, 3), device=self.device, dtype=torch.float32)
+            cand[:, 0] = gs_rand_float(x_range[0], x_range[1], (sample_n,), self.device)
+            cand[:, 1] = gs_rand_float(y_range[0], y_range[1], (sample_n,), self.device)
+            cand[:, 2] = gs_rand_float(z_range[0], z_range[1], (sample_n,), self.device)
+
+            overlap = self._goal_overlaps_active_static_obstacles(cand[:, :2], margin=margin)
+            accept = ~overlap
+            if accept.any():
+                accepted_ids = invalid[accept]
+                positions[accepted_ids] = cand[accept]
+                valid[accepted_ids] = True
+
+        # Robust fallback if dense maps make pure rejection difficult.
+        remaining = (~valid).nonzero(as_tuple=False).flatten()
+        if remaining.numel() > 0:
+            y_candidates = torch.linspace(
+                float(y_range[0]), float(y_range[1]), steps=9, device=self.device
+            )
+            x_candidates = torch.tensor(
+                [float(x_range[1]), float(x_range[1]) - 0.4, float(x_range[1]) - 0.8],
+                device=self.device,
+                dtype=torch.float32,
+            )
+            z_mid = 0.5 * (float(z_range[0]) + float(z_range[1]))
+
+            for idx in remaining.tolist():
+                assigned = False
+                for xc in x_candidates.tolist():
+                    for yc in y_candidates.tolist():
+                        test_xy = torch.tensor([[xc, yc]], device=self.device, dtype=torch.float32)
+                        if not bool(self._goal_overlaps_active_static_obstacles(test_xy, margin=margin)[0].item()):
+                            positions[idx] = torch.tensor([xc, yc, z_mid], device=self.device, dtype=torch.float32)
+                            assigned = True
+                            break
+                    if assigned:
+                        break
+
+                if not assigned:
+                    positions[idx, 0] = float(x_range[1])
+                    positions[idx, 1] = 0.0
+                    positions[idx, 2] = z_mid
+
         return positions
 
     def _sample_respawn_outside_obstacle_region(self, envs_idx: torch.Tensor) -> torch.Tensor:

@@ -4,7 +4,29 @@ A drone navigation project using Genesis simulator and reinforcement learning.
 
 ## Environment Setup
 
-### 1. Create Conda Environment
+### Option A: One-click Bootstrap (Recommended)
+
+```bash
+# Default: env=drones_nav, python=3.11
+bash scripts/start_env.sh
+```
+
+Useful flags:
+
+```bash
+# Create with custom env name/python version
+bash scripts/start_env.sh -n drones_nav_py311 -p 3.11
+
+# If env exists, remove and recreate
+bash scripts/start_env.sh --recreate
+
+# Skip smoke check imports
+bash scripts/start_env.sh --skip-check
+```
+
+### Option B: Manual Setup
+
+#### 1. Create Conda Environment
 
 ```bash
 # Create a new conda environment with Python 3.11
@@ -12,13 +34,13 @@ conda create -n drones_nav python=3.11
 conda activate drones_nav
 ```
 
-### 2. Install Genesis
+#### 2. Install Genesis
 
 ```bash
 pip install genesis-world==0.3.13
 ```
 
-### 3. Install LidarSensor
+#### 3. Install LidarSensor
 
 LidarSensor provides the LiDAR sensor implementation for obstacle detection.
 
@@ -31,7 +53,7 @@ cd LidarSensor
 pip install -e .
 ```
 
-### 4. Install point_rl
+#### 4. Install point_rl
 
 point_rl is a TensorDict/TorchRL-based PPO implementation for reinforcement learning training.
 
@@ -54,7 +76,7 @@ pip install --no-deps --force-reinstall point_rl/vendor/rl
 pip install -e point_rl
 ```
 
-### 5. Verify Installation
+#### 5. Verify Installation
 
 ```bash
 # Verify tensordict and torchrl installation

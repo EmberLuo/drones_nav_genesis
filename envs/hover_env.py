@@ -487,10 +487,19 @@ class HoverEnv(
         quat = quat / quat.norm(dim=1, keepdim=True).clamp(min=1e-8)
         return quat.to(dtype=gs.tc_float)
 
-    def reset_idx(self, envs_idx):
+    def reset_idx(self, envs_idx, success_mask: torch.Tensor | None = None):
         # 如果传入的环境索引列表为空，则直接返回
         if len(envs_idx) == 0:
             return
+
+        if success_mask is None:
+            prev_success = torch.zeros(
+                (len(envs_idx),), device=self.device, dtype=torch.bool
+            )
+        else:
+            prev_success = success_mask[envs_idx].to(dtype=torch.bool)
+        if hasattr(self, "_record_episode_success"):
+            self._record_episode_success(prev_success)
 
         # 采样在障碍物区域外的重生位置
         respawn_pos = self._sample_respawn_outside_obstacle_region(envs_idx)
@@ -537,6 +546,16 @@ class HoverEnv(
             self.nonfinite_control_count[envs_idx]
         ).item()
         self.nonfinite_control_count[envs_idx] = 0.0
+        if hasattr(self, "_get_curriculum_success_rate"):
+            self.extras["episode"]["curriculum_stage"] = float(
+                int(getattr(self, "static_curriculum_stage_idx", 0)) + 1
+            )
+            self.extras["episode"]["curriculum_active_obstacles"] = float(
+                int(getattr(self, "current_static_obstacle_count", 0))
+            )
+            self.extras["episode"]["curriculum_success_rate"] = float(
+                self._get_curriculum_success_rate()
+            )
 
         # 重置时显式初始化当前/下一目标，避免首帧使用历史 next_commands。
         curr_goals = self._sample_goal_uniform(len(envs_idx))
@@ -556,8 +575,22 @@ class HoverEnv(
         self._lidar_hist_head[envs_idx] = 0
 
     def on_iteration_end(self):
-        # 检查是否需要在每次迭代结束时重置静态障碍物
-        if bool(self.static_obs_cfg.get("reset_each_iteration", True)):
+        promoted = False
+        if hasattr(self, "_maybe_promote_curriculum_stage"):
+            promoted = bool(self._maybe_promote_curriculum_stage())
+
+        refresh_policy = str(
+            self.static_obs_cfg.get("refresh_policy", "on_curriculum_upgrade")
+        ).lower()
+        if refresh_policy == "every_iteration":
+            refresh_static_map = True
+        elif refresh_policy == "never":
+            refresh_static_map = False
+        else:
+            # Default: only refresh static map when curriculum stage is promoted.
+            refresh_static_map = promoted
+
+        if refresh_static_map:
             # 将共享障碍物位置设置为None
             self._shared_obstacle_positions = None
             # 重置所有环境ID对应的静态障碍物

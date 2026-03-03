@@ -82,6 +82,18 @@ class RewardMixin:
         crash_rew[self.crash_condition] = 1
         return crash_rew
 
+    def _reward_target_reached(self):
+        target_reached = None
+        if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):
+            target_reached = self.termination_reasons.get("target_reached", None)
+
+        if target_reached is None:
+            return torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_float)
+
+        rew = torch.zeros((self.num_envs,), device=self.device, dtype=gs.tc_float)
+        rew[target_reached] = 1
+        return rew
+
     def _reward_ang_vel_termination(self):
         ang_vel_violation = None
         if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):

@@ -108,9 +108,6 @@ class StepPipelineMixin:
             degrees=True,
         )
 
-        envs_idx = self._at_target()
-        self._resample_commands(envs_idx)
-
     def _compute_rewards(self, active_mask: torch.Tensor | None = None):
         self.rew_buf[:] = 0.0
         for name, reward_func in self.reward_functions.items():
@@ -123,10 +120,14 @@ class StepPipelineMixin:
 
         return self.rew_buf
 
-    def _auto_reset_done_envs(self, done_mask: torch.Tensor):
+    def _auto_reset_done_envs(
+        self,
+        done_mask: torch.Tensor,
+        success_mask: torch.Tensor | None = None,
+    ):
         reset_idx = done_mask.nonzero(as_tuple=False).flatten()
         if len(reset_idx) > 0:
-            self.reset_idx(reset_idx)
+            self.reset_idx(reset_idx, success_mask=success_mask)
 
     def _build_transition(
         self,
@@ -149,6 +150,7 @@ class StepPipelineMixin:
         done_out = torch.zeros((self.num_envs,), device=self.device, dtype=torch.bool)
         terminated_out = torch.zeros((self.num_envs,), device=self.device, dtype=torch.bool)
         truncated_out = torch.zeros((self.num_envs,), device=self.device, dtype=torch.bool)
+        target_reached_out = torch.zeros((self.num_envs,), device=self.device, dtype=torch.bool)
 
         for _ in range(int(getattr(self, "hold_steps", 1))):
             active_mask = ~done_out
@@ -162,13 +164,42 @@ class StepPipelineMixin:
             self._invalidate_lidar_scan_cache()
 
             dyn_obs_collision = self._check_dyn_obs_collision()
-            done, terminated, truncated = self._compute_done(dyn_obs_collision)
+            static_obs_collision = (
+                self._check_static_obs_collision()
+                if hasattr(self, "_check_static_obs_collision")
+                else torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+            )
+            done, terminated, truncated = self._compute_done(
+                dyn_obs_collision, static_obs_collision
+            )
             nonfinite_control = getattr(self, "_nonfinite_control_mask", None)
             if nonfinite_control is not None and nonfinite_control.any():
                 terminated = terminated | nonfinite_control
                 done = done | nonfinite_control
                 if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):
                     self.termination_reasons["nonfinite_control"] = nonfinite_control
+
+            target_reached = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+            target_envs_idx = self._at_target()
+            if len(target_envs_idx) > 0:
+                target_hit_mask = torch.zeros(
+                    self.num_envs, device=self.device, dtype=torch.bool
+                )
+                target_hit_mask[target_envs_idx] = True
+                target_hit_mask &= active_mask
+
+                reset_on_target = bool(self.episode_cfg.get("reset_on_target", True))
+                if reset_on_target:
+                    # Existing termination takes precedence if target and crash happen together.
+                    target_reached = target_hit_mask & (~done)
+                    done = done | target_reached
+                    terminated = terminated | target_reached
+                else:
+                    self._resample_commands(target_hit_mask.nonzero(as_tuple=False).flatten())
+
+            target_reached_out |= target_reached
+            if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):
+                self.termination_reasons["target_reached"] = target_reached
 
             self._compute_rewards(active_mask=active_mask)
             rew_out[active_mask] += self.rew_buf[active_mask]
@@ -179,8 +210,11 @@ class StepPipelineMixin:
             terminated_out |= active_mask & terminated
             truncated_out |= active_mask & truncated
 
+        if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):
+            self.termination_reasons["target_reached"] = target_reached_out
+
         if done_out.any():
-            self._auto_reset_done_envs(done_out)
+            self._auto_reset_done_envs(done_out, success_mask=target_reached_out)
             self._invalidate_lidar_scan_cache()
 
         if not self._has_lidar_scan_cache():

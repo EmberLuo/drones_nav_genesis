@@ -150,7 +150,7 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
 
 def main():
     envkey = {
-        "waypoint_passing": "s2_env_config",
+        "waypoint_passing": "s3_env_config",
     }
     trainkey = {
         "waypoint_passing": "s2_train_config",

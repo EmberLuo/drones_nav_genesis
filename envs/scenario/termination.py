@@ -2,7 +2,11 @@ import torch
 
 
 class TerminationMixin:
-    def _compute_done(self, dyn_obs_collision: torch.Tensor):
+    def _compute_done(
+        self,
+        dyn_obs_collision: torch.Tensor,
+        static_obs_collision: torch.Tensor | None = None,
+    ):
         """Compute step termination masks.
 
         Crash terminations:
@@ -10,6 +14,7 @@ class TerminationMixin:
           - too low relative to goal / close to ground
           - optionally too high relative to goal (configurable)
           - dynamic obstacle collision
+          - static obstacle collision
 
         Unpenalized terminations:
           - too high relative to goal (default: reset without crash penalty)
@@ -46,9 +51,25 @@ class TerminationMixin:
         rel_z_too_low = self.rel_pos[:, 2] > max_rel_z
         close_to_ground = self.base_pos[:, 2] < min_height
 
+        # 绝对世界坐标边界检查
+        world_boundary_cfg = term.get("world_boundary", {})
+        if world_boundary_cfg.get("enable", False):
+            x_min = float(world_boundary_cfg.get("x_min", -float("inf")))
+            x_max = float(world_boundary_cfg.get("x_max", float("inf")))
+            y_min = float(world_boundary_cfg.get("y_min", -float("inf")))
+            y_max = float(world_boundary_cfg.get("y_max", float("inf")))
+            world_x_violation = (self.base_pos[:, 0] < x_min) | (self.base_pos[:, 0] > x_max)
+            world_y_violation = (self.base_pos[:, 1] < y_min) | (self.base_pos[:, 1] > y_max)
+            world_boundary_violation = world_x_violation | world_y_violation
+        else:
+            world_boundary_violation = torch.zeros_like(pitch_over)
+
+        if static_obs_collision is None:
+            static_obs_collision = torch.zeros_like(dyn_obs_collision)
+
         # Combined checks.
         attitude_violation = pitch_over | roll_over
-        xy_violation = rel_x_over | rel_y_over
+        xy_violation = rel_x_over | rel_y_over | world_boundary_violation
         zeros = torch.zeros_like(attitude_violation)
 
         if ang_vel_term_enable:
@@ -76,6 +97,7 @@ class TerminationMixin:
             | rel_z_too_high_penalized_termination
             | close_to_ground
             | dyn_obs_collision
+            | static_obs_collision
             | attitude_penalized_termination
         )
         unpenalized_termination_mask = (
@@ -93,8 +115,10 @@ class TerminationMixin:
             "rel_z_too_low": rel_z_too_low,
             "close_to_ground": close_to_ground,
             "dynamic_collision": dyn_obs_collision,
+            "static_collision": static_obs_collision,
             "attitude_violation": attitude_violation,
             "xy_violation": xy_violation,
+            "world_boundary_violation": world_boundary_violation,
             "ang_vel_roll_over": ang_vel_roll_over,
             "ang_vel_pitch_over": ang_vel_pitch_over,
             "ang_vel_yaw_over": ang_vel_yaw_over,

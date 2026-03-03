@@ -99,6 +99,43 @@ class LidarMixin:
         )
         return vertices, faces
 
+    @staticmethod
+    def _build_cylinder_mesh(center_xyz, radius, height, segments=16):
+        cx, cy, cz = center_xyz
+        r = float(radius)
+        h = float(height)
+        hz = 0.5 * h
+        segments = max(8, int(segments))
+
+        vertices = np.zeros((2 + 2 * segments, 3), dtype=np.float32)
+        vertices[0] = np.array([cx, cy, cz - hz], dtype=np.float32)  # bottom center
+        vertices[1] = np.array([cx, cy, cz + hz], dtype=np.float32)  # top center
+
+        for i in range(segments):
+            theta = 2.0 * np.pi * i / segments
+            x = cx + r * np.cos(theta)
+            y = cy + r * np.sin(theta)
+            vertices[2 + 2 * i] = np.array([x, y, cz - hz], dtype=np.float32)      # bottom ring
+            vertices[2 + 2 * i + 1] = np.array([x, y, cz + hz], dtype=np.float32)  # top ring
+
+        faces = []
+        for i in range(segments):
+            j = (i + 1) % segments
+            b_i = 2 + 2 * i
+            t_i = b_i + 1
+            b_j = 2 + 2 * j
+            t_j = b_j + 1
+
+            # Side surface.
+            faces.append([b_i, b_j, t_j])
+            faces.append([b_i, t_j, t_i])
+            # Bottom cap.
+            faces.append([0, b_j, b_i])
+            # Top cap.
+            faces.append([1, t_i, t_j])
+
+        return vertices, np.asarray(faces, dtype=np.int32)
+
     def _build_lidar_vertices_faces_env0(self):
         vertices_parts = []
         faces_parts = []
@@ -113,14 +150,46 @@ class LidarMixin:
         if num_obstacles > 0:
             obstacle_sizes = self.obstacle_sizes.detach().cpu().numpy()
             obstacle_positions = self._obstacle_positions_env[:, 0, :].detach().cpu().numpy()
-            for obstacle_idx in range(num_obstacles):
-                box_vertices, box_faces = self._build_box_mesh(
-                    center_xyz=obstacle_positions[obstacle_idx],
-                    size_xyz=obstacle_sizes[obstacle_idx],
-                )
-                vertices_parts.append(box_vertices)
-                faces_parts.append(box_faces + vertex_offset)
-                vertex_offset += box_vertices.shape[0]
+
+            active_idx = getattr(self, "active_static_obstacle_indices", None)
+            if active_idx is None:
+                active_indices = np.arange(num_obstacles, dtype=np.int32)
+            else:
+                active_indices = active_idx.detach().cpu().numpy().astype(np.int32, copy=False)
+
+            kinds = getattr(self, "static_obs_kind_tensor", None)
+            radii = getattr(self, "static_obs_radius_tensor", None)
+            heights = getattr(self, "static_obs_height_tensor", None)
+
+            for obstacle_idx in active_indices:
+                kind = 0
+                if kinds is not None and kinds.numel() > obstacle_idx:
+                    kind = int(kinds[obstacle_idx].item())
+
+                if kind == getattr(self, "STATIC_KIND_CYLINDER", 1) and radii is not None:
+                    radius = float(radii[obstacle_idx].item())
+                    height = float(heights[obstacle_idx].item()) if heights is not None else float(
+                        obstacle_sizes[obstacle_idx][2]
+                    )
+                    cyl_vertices, cyl_faces = self._build_cylinder_mesh(
+                        center_xyz=obstacle_positions[obstacle_idx],
+                        radius=radius,
+                        height=height,
+                        segments=16,
+                    )
+                    vertices_parts.append(cyl_vertices)
+                    faces_parts.append(cyl_faces + vertex_offset)
+                    vertex_offset += cyl_vertices.shape[0]
+                else:
+                    box_vertices, box_faces = self._build_box_mesh(
+                        center_xyz=obstacle_positions[obstacle_idx],
+                        size_xyz=obstacle_sizes[obstacle_idx],
+                    )
+                    vertices_parts.append(box_vertices)
+                    faces_parts.append(box_faces + vertex_offset)
+                    vertex_offset += box_vertices.shape[0]
+
+        self._lidar_static_vertex_count = vertex_offset
 
         if getattr(self, "enable_dynamic_obstacles", False) and getattr(self, "num_dynamic_obstacles", 0) > 0:
             for i in range(self.num_dynamic_obstacles):
@@ -216,7 +285,7 @@ class LidarMixin:
         if not hasattr(self, "_lidar_vertex_tensor") or self._lidar_vertex_tensor is None:
             return
 
-        num_static_verts = 4 + int(self.obstacle_sizes.shape[0]) * 8
+        num_static_verts = int(getattr(self, "_lidar_static_vertex_count", 4))
 
         for i in range(self.num_dynamic_obstacles):
             pos = self.dyn_obs_state[i]
