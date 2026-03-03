@@ -81,7 +81,7 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
 
     # Guard against impossible start states: fixed respawn + goal ranges outside rel termination bounds.
     respawn_mode = str(getattr(env, "episode_cfg", {}).get("respawn_mode", "outer_ring"))
-    if respawn_mode != "outer_ring":
+    if respawn_mode == "fixed":
         init_x = float(env.base_init_pos[0].item())
         init_y = float(env.base_init_pos[1].item())
         init_z = float(env.base_init_pos[2].item())

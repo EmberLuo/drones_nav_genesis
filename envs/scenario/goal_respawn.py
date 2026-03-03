@@ -140,7 +140,71 @@ class GoalRespawnMixin:
             return torch.zeros((0, 3), device=self.device, dtype=torch.float32)
 
         respawn_cfg = self.episode_cfg
-        mode = str(respawn_cfg.get("respawn_mode", "outer_ring"))
+        mode = str(respawn_cfg.get("respawn_mode", "outer_ring")).lower()
+        if mode == "fixed":
+            return self.base_init_pos.view(1, 3).repeat(n, 1)
+        if mode in ("uniform", "goal_like", "random"):
+            x_default = float(self.base_init_pos[0].item())
+            y_default = float(self.base_init_pos[1].item())
+            z_default = float(self.base_init_pos[2].item())
+            x_range = respawn_cfg.get("respawn_pos_x_range", [x_default, x_default])
+            y_range = respawn_cfg.get("respawn_pos_y_range", [y_default, y_default])
+            z_range = respawn_cfg.get("respawn_pos_z_range", [z_default, z_default])
+            x_min, x_max = float(x_range[0]), float(x_range[1])
+            y_min, y_max = float(y_range[0]), float(y_range[1])
+            z_min, z_max = float(z_range[0]), float(z_range[1])
+
+            max_attempts = int(respawn_cfg.get("respawn_max_attempts", 64))
+            dyn_clearance = float(respawn_cfg.get("respawn_dynamic_clearance", 0.8))
+            avoid_static = bool(respawn_cfg.get("respawn_avoid_static_obstacles", True))
+            static_margin = float(respawn_cfg.get("respawn_static_margin", 0.3))
+
+            positions = torch.zeros((n, 3), device=self.device, dtype=torch.float32)
+            valid_mask = torch.zeros((n,), device=self.device, dtype=torch.bool)
+
+            dyn_xy = None
+            if getattr(self, "enable_dynamic_obstacles", False) and getattr(self, "num_dynamic_obstacles", 0) > 0:
+                dyn_xy = self.dyn_obs_state[:, :2]
+
+            for _ in range(max_attempts):
+                invalid = (~valid_mask).nonzero(as_tuple=False).flatten()
+                if len(invalid) == 0:
+                    break
+
+                sample_n = int(len(invalid))
+                cand = torch.zeros((sample_n, 3), device=self.device, dtype=torch.float32)
+                cand[:, 0] = gs_rand_float(x_min, x_max, (sample_n,), self.device)
+                cand[:, 1] = gs_rand_float(y_min, y_max, (sample_n,), self.device)
+                cand[:, 2] = gs_rand_float(z_min, z_max, (sample_n,), self.device)
+
+                if avoid_static:
+                    static_ok = ~self._goal_overlaps_active_static_obstacles(
+                        cand[:, :2], margin=static_margin
+                    )
+                else:
+                    static_ok = torch.ones((sample_n,), device=self.device, dtype=torch.bool)
+
+                if dyn_xy is not None:
+                    dists = torch.cdist(cand[:, :2], dyn_xy)
+                    dyn_ok = dists.min(dim=1).values > dyn_clearance
+                else:
+                    dyn_ok = torch.ones((sample_n,), device=self.device, dtype=torch.bool)
+
+                accepted = static_ok & dyn_ok
+                if accepted.any():
+                    accepted_ids = invalid[accepted]
+                    positions[accepted_ids] = cand[accepted]
+                    valid_mask[accepted_ids] = True
+
+            remaining = (~valid_mask).nonzero(as_tuple=False).flatten()
+            if len(remaining) > 0:
+                fallback = torch.zeros((len(remaining), 3), device=self.device, dtype=torch.float32)
+                fallback[:, 0] = x_min
+                fallback[:, 1] = torch.linspace(y_min, y_max, len(remaining), device=self.device)
+                fallback[:, 2] = 0.5 * (z_min + z_max)
+                positions[remaining] = fallback
+
+            return positions
         if mode != "outer_ring":
             return self.base_init_pos.view(1, 3).repeat(n, 1)
 
