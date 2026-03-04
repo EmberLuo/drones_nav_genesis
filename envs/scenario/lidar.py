@@ -499,6 +499,261 @@ class LidarMixin:
         el_idx = torch.clamp(el_idx, 0, self.sector_el_bins - 1)
         return az_idx * self.sector_el_bins + el_idx
 
+    def _reduce_sector_distances(
+        self,
+        flat_idx_all: torch.Tensor,
+        endpoint_dist_flat: torch.Tensor,
+        hit_flat: torch.Tensor,
+        batch_size: int,
+        num_sectors: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reduce per-ray distances into per-sector unknown/max and nearest/min tensors."""
+        d_unknown = torch.zeros(
+            (batch_size, num_sectors), device=self.device, dtype=torch.float32
+        )
+        d_near = torch.full(
+            (batch_size, num_sectors), float("inf"), device=self.device, dtype=torch.float32
+        )
+
+        flat_idx_all = flat_idx_all.to(torch.long)
+        endpoint_dist_flat = endpoint_dist_flat.to(torch.float32)
+        hit_flat = hit_flat.to(torch.bool)
+
+        d_unknown.view(-1).scatter_reduce_(
+            0,
+            flat_idx_all,
+            endpoint_dist_flat,
+            reduce="amax",
+            include_self=True,
+        )
+
+        if bool(hit_flat.any().item()):
+            d_near.view(-1).scatter_reduce_(
+                0,
+                flat_idx_all[hit_flat],
+                endpoint_dist_flat[hit_flat],
+                reduce="amin",
+                include_self=True,
+            )
+        return d_unknown, d_near
+
+    def _compute_history_endpoints_body(
+        self,
+        hist_ranges: torch.Tensor,
+        hist_pos: torch.Tensor,
+        hist_quat_xyzw: torch.Tensor,
+        hist_ray_dirs: torch.Tensor,
+        curr_pos: torch.Tensor,
+        curr_rot_t: torch.Tensor,
+        *,
+        no_hit_threshold: float | None = None,
+        distance_cap_m: float | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Convert history lidar hits into current-body-frame endpoints.
+
+        Inputs are batched by history-slot pairs:
+          hist_ranges    [S, R]
+          hist_pos       [S, 3]
+          hist_quat_xyzw [S, 4]
+          hist_ray_dirs  [S, R, 3]
+          curr_pos       [S, 3]
+          curr_rot_t     [S, 3, 3] (world->current-body)
+        """
+        if no_hit_threshold is None:
+            no_hit_threshold = float(self.no_hit_threshold)
+        else:
+            no_hit_threshold = float(no_hit_threshold)
+        if distance_cap_m is None:
+            distance_cap_m = float(self.distance_cap_m)
+        else:
+            distance_cap_m = float(distance_cap_m)
+
+        hist_ranges = torch.nan_to_num(
+            hist_ranges.to(torch.float32),
+            nan=no_hit_threshold,
+            posinf=no_hit_threshold,
+            neginf=0.0,
+        ).clamp(0.0, no_hit_threshold)
+        hist_pos = hist_pos.to(torch.float32)
+        hist_quat_xyzw = hist_quat_xyzw.to(torch.float32)
+        hist_ray_dirs = hist_ray_dirs.to(torch.float32)
+        curr_pos = curr_pos.to(torch.float32)
+        curr_rot_t = curr_rot_t.to(torch.float32)
+
+        hist_rot = self._quat_xyzw_to_rotmat(hist_quat_xyzw)
+        ray_world = torch.einsum("sij,srj->sri", hist_rot, hist_ray_dirs)
+        ray_body = torch.einsum("sij,srj->sri", curr_rot_t, ray_world)
+        offset_body = torch.einsum("sij,sj->si", curr_rot_t, hist_pos - curr_pos)
+
+        hit_mask = hist_ranges < no_hit_threshold
+        obs_depth = torch.where(
+            hit_mask,
+            torch.clamp(hist_ranges, 0.0, distance_cap_m),
+            torch.full_like(hist_ranges, distance_cap_m),
+        )
+        endpoint_body = offset_body.unsqueeze(1) + ray_body * obs_depth.unsqueeze(2)
+        endpoint_dist = torch.norm(endpoint_body, dim=2).clamp(0.0, distance_cap_m)
+        return endpoint_body, endpoint_dist, hit_mask
+
+    def _gather_single_env_history_batch(self, env_id: int):
+        """Gather valid history tensors for one env, ready for shared geometry path."""
+        if env_id < 0 or env_id >= int(getattr(self, "num_envs", 0)):
+            return None
+        if getattr(self, "_lidar_hist_valid", None) is None:
+            return None
+        if getattr(self, "_lidar_hist_ray_ref", None) is None:
+            return None
+        if getattr(self, "_lidar_hist_ray_valid", None) is None:
+            return None
+        if getattr(self, "_lidar_hist_ranges", None) is None:
+            return None
+        if getattr(self, "_lidar_hist_sensor_pos", None) is None:
+            return None
+        if getattr(self, "_lidar_hist_sensor_quat", None) is None:
+            return None
+        if getattr(self, "_lidar_hist_ray_dirs", None) is None:
+            return None
+
+        total_rays = int(getattr(self, "lidar_num_rays", 0))
+        if total_rays <= 0:
+            return None
+
+        hist_valid = self._lidar_hist_valid[env_id]
+        hist_slots = torch.nonzero(hist_valid, as_tuple=False).flatten()
+        if hist_slots.numel() == 0:
+            return None
+
+        ray_ref = self._lidar_hist_ray_ref[env_id, hist_slots].to(torch.long)
+        slot_valid = self._lidar_hist_ray_valid[ray_ref]
+        if not bool(slot_valid.any().item()):
+            return None
+
+        hist_slots = hist_slots[slot_valid]
+        ray_ref = ray_ref[slot_valid]
+        if hist_slots.numel() == 0:
+            return None
+
+        count = int(hist_slots.numel())
+        curr_pos = self.base_pos[env_id].to(torch.float32).view(1, 3).expand(count, 3)
+        curr_rot_t = (
+            quat_to_R(self.base_quat[env_id].unsqueeze(0))
+            .to(torch.float32)
+            .transpose(1, 2)
+            .expand(count, 3, 3)
+        )
+
+        return {
+            "hist_ranges": self._lidar_hist_ranges[env_id, hist_slots, :total_rays],
+            "hist_pos": self._lidar_hist_sensor_pos[env_id, hist_slots],
+            "hist_quat_xyzw": self._lidar_hist_sensor_quat[env_id, hist_slots],
+            "hist_ray_dirs": self._lidar_hist_ray_dirs[ray_ref, :total_rays],
+            "curr_pos": curr_pos,
+            "curr_rot_t": curr_rot_t,
+            "hist_slots": hist_slots,
+        }
+
+    def _compute_single_env_history_sector_debug(
+        self,
+        env_id: int = 0,
+        include_world_points: bool = True,
+    ):
+        """Compute single-env history + sector-nearest debug bundle from the same reduction path."""
+        if env_id < 0 or env_id >= int(getattr(self, "num_envs", 0)):
+            return None
+        if not hasattr(self, "_gather_single_env_history_batch"):
+            return None
+        if not hasattr(self, "_compute_history_endpoints_body"):
+            return None
+
+        batch = self._gather_single_env_history_batch(env_id)
+        if batch is None:
+            return None
+
+        endpoint_body, endpoint_dist, hit_mask = self._compute_history_endpoints_body(
+            hist_ranges=batch["hist_ranges"],
+            hist_pos=batch["hist_pos"],
+            hist_quat_xyzw=batch["hist_quat_xyzw"],
+            hist_ray_dirs=batch["hist_ray_dirs"],
+            curr_pos=batch["curr_pos"],
+            curr_rot_t=batch["curr_rot_t"],
+        )
+        if endpoint_body.numel() == 0:
+            return None
+
+        num_sectors = int(self.sector_az_bins) * int(self.sector_el_bins)
+        sector_idx = self._vectors_to_sector_idx_body(endpoint_body.reshape(-1, 3)).reshape_as(
+            endpoint_dist
+        )
+
+        flat_idx_all = sector_idx.reshape(-1)
+        endpoint_dist_flat = endpoint_dist.reshape(-1)
+        hit_flat = hit_mask.reshape(-1)
+
+        d_unknown_2d, d_near_2d = self._reduce_sector_distances(
+            flat_idx_all=flat_idx_all,
+            endpoint_dist_flat=endpoint_dist_flat,
+            hit_flat=hit_flat,
+            batch_size=1,
+            num_sectors=num_sectors,
+        )
+        d_unknown = d_unknown_2d.squeeze(0)
+        d_near = d_near_2d.squeeze(0)
+        has_hit = torch.isfinite(d_near)
+
+        values = torch.where(
+            has_hit,
+            d_near.clamp(0.0, float(self.distance_cap_m)),
+            float(self.unknown_base) - d_unknown.clamp(0.0, float(self.distance_cap_m)),
+        ).clamp(0.0, float(self.unknown_base))
+
+        idx_hit = flat_idx_all[hit_flat]
+        dist_hit = endpoint_dist_flat[hit_flat]
+        pts_hit = endpoint_body.reshape(-1, 3)[hit_flat]
+
+        if idx_hit.numel() > 0:
+            order = torch.argsort(dist_hit, stable=True)
+            idx_sorted = idx_hit[order].to(torch.long)
+            pts_sorted = pts_hit[order]
+            sorted_len = int(idx_sorted.numel())
+            rank = torch.arange(sorted_len, device=self.device, dtype=torch.long)
+            first_rank = torch.full(
+                (num_sectors,), sorted_len, device=self.device, dtype=torch.long
+            )
+            first_rank.scatter_reduce_(
+                0,
+                idx_sorted,
+                rank,
+                reduce="amin",
+                include_self=True,
+            )
+            has_nearest = first_rank < sorted_len
+            nearest_sector_idx = torch.nonzero(has_nearest, as_tuple=False).flatten()
+            nearest_points_body = pts_sorted[first_rank[has_nearest]]
+        else:
+            nearest_sector_idx = torch.zeros((0,), device=self.device, dtype=torch.long)
+            nearest_points_body = torch.zeros((0, 3), device=self.device, dtype=torch.float32)
+
+        nearest_points_world = None
+        if include_world_points:
+            curr_pos = self.base_pos[env_id].to(torch.float32)
+            curr_rot = quat_to_R(self.base_quat[env_id].unsqueeze(0)).to(torch.float32).squeeze(0)
+            nearest_points_world = torch.matmul(
+                nearest_points_body, curr_rot.transpose(0, 1)
+            ) + curr_pos.view(1, 3)
+
+        return {
+            "endpoint_body": endpoint_body,
+            "endpoint_dist": endpoint_dist,
+            "hit_mask": hit_mask,
+            "sector_idx": sector_idx,
+            "d_near": d_near,
+            "has_hit": has_hit,
+            "sector_values": values,
+            "nearest_points_body": nearest_points_body,
+            "nearest_sector_idx": nearest_sector_idx,
+            "nearest_points_world": nearest_points_world,
+        }
+
     def _push_lidar_history_if_sample_tick(self):
         if self.lidar_sensor is None:
             return
@@ -595,57 +850,28 @@ class LidarMixin:
             hist_idx = slot_pairs[:, 1]
             e_global = e_local + env_start
 
-            hist_ranges = self._lidar_hist_ranges[e_global, hist_idx, :total_rays].to(torch.float32)
-            hist_ranges = torch.nan_to_num(
-                hist_ranges,
-                nan=no_hit_threshold,
-                posinf=no_hit_threshold,
-                neginf=0.0,
-            ).clamp(0.0, no_hit_threshold)
-            hist_pos = self._lidar_hist_sensor_pos[e_global, hist_idx].to(torch.float32)
-            hist_quat = self._lidar_hist_sensor_quat[e_global, hist_idx].to(torch.float32)
             ray_slot = ray_ref[e_local, hist_idx]
-            hist_ray_dirs = self._lidar_hist_ray_dirs[ray_slot]
-
-            curr_pos_s = curr_pos[e_global]
-            curr_rot_t_s = curr_rot_t[e_global]
-            hist_rot = self._quat_xyzw_to_rotmat(hist_quat)
-
-            ray_world = torch.einsum("sij,srj->sri", hist_rot, hist_ray_dirs)
-            ray_body = torch.einsum("sij,srj->sri", curr_rot_t_s, ray_world)
-            offset_body = torch.einsum("sij,sj->si", curr_rot_t_s, hist_pos - curr_pos_s)
-
-            hit_mask = hist_ranges < no_hit_threshold
-            obs_depth = torch.where(
-                hit_mask,
-                torch.clamp(hist_ranges, 0.0, distance_cap_m),
-                torch.full_like(hist_ranges, distance_cap_m),
+            endpoint_body, endpoint_dist, hit_mask = self._compute_history_endpoints_body(
+                hist_ranges=self._lidar_hist_ranges[e_global, hist_idx, :total_rays],
+                hist_pos=self._lidar_hist_sensor_pos[e_global, hist_idx],
+                hist_quat_xyzw=self._lidar_hist_sensor_quat[e_global, hist_idx],
+                hist_ray_dirs=self._lidar_hist_ray_dirs[ray_slot, :total_rays],
+                curr_pos=curr_pos[e_global],
+                curr_rot_t=curr_rot_t[e_global],
+                no_hit_threshold=no_hit_threshold,
+                distance_cap_m=distance_cap_m,
             )
-            endpoint_body = offset_body.unsqueeze(1) + ray_body * obs_depth.unsqueeze(2)
-            endpoint_dist = torch.norm(endpoint_body, dim=2).clamp(0.0, distance_cap_m)
             idx_all = self._vectors_to_sector_idx_body(endpoint_body.reshape(-1, 3)).reshape_as(endpoint_dist)
-
-            d_unknown = torch.zeros((chunk_envs, num_sectors), device=self.device, dtype=torch.float32)
-            d_near = torch.full((chunk_envs, num_sectors), float("inf"), device=self.device, dtype=torch.float32)
-
             # Flattened index for 2D scatter: env_local * num_sectors + sector_idx.
             flat_idx_all = (e_local.unsqueeze(1) * num_sectors + idx_all).reshape(-1)
             endpoint_dist_flat = endpoint_dist.reshape(-1)
-            d_unknown.view(-1).scatter_reduce_(
-                0,
-                flat_idx_all,
-                endpoint_dist_flat,
-                reduce="amax",
-                include_self=True,
-            )
-
             hit_sel = hit_mask.reshape(-1)
-            d_near.view(-1).scatter_reduce_(
-                0,
-                flat_idx_all[hit_sel],
-                endpoint_dist_flat[hit_sel],
-                reduce="amin",
-                include_self=True,
+            d_unknown, d_near = self._reduce_sector_distances(
+                flat_idx_all=flat_idx_all,
+                endpoint_dist_flat=endpoint_dist_flat,
+                hit_flat=hit_sel,
+                batch_size=chunk_envs,
+                num_sectors=num_sectors,
             )
 
             has_hit = torch.isfinite(d_near)

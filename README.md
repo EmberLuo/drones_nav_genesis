@@ -114,3 +114,27 @@ python drones_train.py -e experiment_name -B 1024 --max_iterations 800
 ```bash
 python drones_eval.py -e experiment_name --ckpt 800
 ```
+
+### Evaluation Debug (History / Sector-Nearest)
+
+Policy-step frequency is controlled by the environment timing (`dt=0.001`, `hold_steps=20`), so policy/debug update is typically `50 Hz`.
+
+```bash
+# Draw 3200-sector history nearest points in Genesis viewer
+python drones_eval.py -e experiment_name --ckpt 800 \
+  --genesis_draw_sector_nearest
+
+# Live matplotlib debug (history cloud + sector-nearest cloud), update every policy step
+python drones_eval.py -e experiment_name --ckpt 800 \
+  --plot_enable --plot_start_step 1 --plot_stride_policy 1 --plot_frame both
+
+# Save synchronized debug arrays to NPZ
+python drones_eval.py -e experiment_name --ckpt 800 \
+  --plot_enable --plot_save_npz --plot_start_step 1 --plot_stride_policy 1
+```
+
+NPZ default output directory:
+
+```text
+logs/<experiment_timestamp>/eval_debug_npz/
+```
