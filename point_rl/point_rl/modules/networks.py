@@ -32,31 +32,29 @@ class GaussianActor(nn.Module):
         return mean, std
 
 
-def make_lidar_vector_encoder() -> nn.Module:
-    # Exteroceptive lidar vector encoder: 3200 -> 128 -> 64 -> 64
-    return nn.Sequential(
-        nn.LazyLinear(128),
-        nn.ELU(),
-        nn.LayerNorm(128),
-        nn.LazyLinear(64),
-        nn.ELU(),
-        nn.LayerNorm(64),
-        nn.LazyLinear(64),
-        nn.ELU(),
-        nn.LayerNorm(64),
-    )
+class SectorCNN(nn.Sequential):
+    """Azimuth wraps at +/- pi. Elevation has two distinct poles."""
+    def __init__(self):
+        layers = []
+        for cin, cout in ((1, 8), (8, 16), (16, 32)):
+            layers.extend([nn.CircularPad2d((0, 0, 2, 2)),
+                           nn.Conv2d(cin, cout, (5, 3), stride=2, padding=(0, 1)), nn.ELU()])
+        super().__init__(Rearrange('b (a e) -> b 1 a e', a=80, e=40), *layers,
+                         nn.Flatten(), nn.Linear(32*10*5, 128), nn.LayerNorm(128))
 
 
-def make_dynamic_obstacle_vector_encoder() -> nn.Module:
-    return nn.Sequential(
-        Rearrange("n k m -> n (k m)"),
-        nn.LazyLinear(128),
-        nn.ELU(),
-        nn.LayerNorm(128),
-        nn.LazyLinear(64),
-        nn.ELU(),
-        nn.LayerNorm(64),
-    )
+class HistoryEncoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.state_proj = nn.Linear(17, 128)
+        self.gru = nn.GRUCell(128, 128)
+
+    def forward(self, images, states, valid):
+        seq = torch.nn.functional.elu(images + self.state_proj(states))
+        h = seq.new_zeros(seq.size(0), 128)
+        for i in range(seq.size(1)):
+            h = torch.where(valid[:, i, None], self.gru(seq[:, i], h), h)
+        return h
 
 
 def make_feature_fusion_mlp() -> nn.Module:

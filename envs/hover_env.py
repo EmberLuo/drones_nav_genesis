@@ -70,12 +70,6 @@ class HoverEnv(
         self.state_xy_norm = float(self.obs_norm_cfg.get("state_xy_norm", 3.0))
         self.state_z_norm = float(self.obs_norm_cfg.get("state_z_norm", 2.0))
         self.state_vel_scale = float(self.obs_norm_cfg.get("state_vel_scale", 0.1))
-        self.dyn_obs_xy_norm = float(self.obs_norm_cfg.get("dyn_obs_xy_norm", 3.0))
-        self.dyn_obs_vel_scale = float(self.obs_norm_cfg.get("dyn_obs_vel_scale", 0.1))
-        self.dyn_obs_max_count = int(
-            obs_cfg.get("dynamic_obstacle", {}).get("max_count", 8)
-        )
-
         # 设置动作和指令的维度
         self.num_actions = int(self.action_cfg["num_actions"])
         self.num_commands = int(self.command_cfg["num_commands"])
@@ -134,14 +128,6 @@ class HoverEnv(
             "y_range", [-default_xy_bound, default_xy_bound]
         )
 
-        # 设置障碍物大小范围
-        self.obstacle_size_min = np.array(
-            self.static_obs_cfg.get("size_min", [0.2, 0.2, 0.4]), dtype=np.float32
-        )
-        self.obstacle_size_max = np.array(
-            self.static_obs_cfg.get("size_max", [0.8, 0.8, 1.8]), dtype=np.float32
-        )
-
         # 计算激光雷达地面范围
         obstacle_xy_extent = max(
             abs(float(self.obstacle_x_range[0])),
@@ -181,7 +167,7 @@ class HoverEnv(
                 dt=self.dt, substeps=int(self.sim_cfg.get("substeps", 2))
             ),
             viewer_options=gs.options.ViewerOptions(
-                max_FPS=int(self.scene_cfg.get("max_visualize_fps", 60)),
+                refresh_rate=int(self.scene_cfg.get("max_visualize_fps", 60)),
                 camera_pos=tuple(viewer_cfg.get("camera_pos", [0.0, 7.0, 3.0])),
                 camera_lookat=tuple(viewer_cfg.get("camera_lookat", [0.0, 0.0, 2.0])),
                 camera_fov=float(viewer_cfg.get("camera_fov", 40)),
@@ -193,7 +179,6 @@ class HoverEnv(
                 ),
             ),
             rigid_options=gs.options.RigidOptions(
-                dt=self.dt,
                 constraint_solver=solver,
                 enable_collision=bool(self.sim_cfg.get("enable_collision", False)),
                 enable_joint_limit=bool(self.sim_cfg.get("enable_joint_limit", False)),
@@ -237,7 +222,7 @@ class HoverEnv(
                 pos=tuple(cam_cfg.get("pos", [0.0, 10.0, 3.0])),
                 lookat=tuple(cam_cfg.get("lookat", [0.0, 0.0, 1.5])),
                 fov=float(cam_cfg.get("fov", 30)),
-                GUI=True,
+                GUI=show_viewer,
             )
         else:
             self.cam = None
@@ -280,18 +265,20 @@ class HoverEnv(
             device=self.device,
         )
         # 设置电机RPM因子
-        self.motor_rpm_factor = (
-            math.sqrt(float(self.action_cfg["twr_max"]))
-            * float(self.action_cfg.get("rpm_scale", 14468.429183500699))
-            * float(self.action_cfg.get("rpm_gain", 4.71))
-        )
+        if self.action_cfg.get("calibrate_hover", False):
+            hover_rpm = torch.sqrt(self.drone.get_mass().reshape(-1, 1) * 9.81 / (self.drone.n_propellers * self.drone.KF))
+        else:
+            # Preserve the actuation model saved with older checkpoints.
+            hover_rpm = float(self.action_cfg.get("rpm_scale", 14468.429183500699)) * float(
+                self.action_cfg.get("rpm_gain", 4.71))
+        self.motor_rpm_factor = math.sqrt(float(self.action_cfg["twr_max"])) * hover_rpm
 
         # 初始化奖励函数和剧集总和（过滤掉零权重奖励项）
         reward_scale_eps = 1e-12
         raw_reward_scales = dict(self.reward_scales)
         self.reward_scales, self.reward_functions, self.episode_sums = {}, {}, {}
         for name, scale in raw_reward_scales.items():
-            scaled = float(scale) * self.dt
+            scaled = float(scale) if name in reward_cfg.get("discrete_terms", []) else float(scale) * self.dt
             if abs(scaled) <= reward_scale_eps:
                 continue
             self.reward_scales[name] = scaled
@@ -308,9 +295,6 @@ class HoverEnv(
             (self.num_envs,), device=self.device, dtype=gs.tc_int
         )
         self.commands = torch.zeros(
-            (self.num_envs, self.num_commands), device=self.device, dtype=gs.tc_float
-        )
-        self.next_commands = torch.zeros(
             (self.num_envs, self.num_commands), device=self.device, dtype=gs.tc_float
         )
 
@@ -342,7 +326,6 @@ class HoverEnv(
         self.rel_pos = torch.zeros(
             (self.num_envs, 3), device=self.device, dtype=gs.tc_float
         )
-        self.next_rel_pos = torch.zeros_like(self.rel_pos)
         self.last_rel_pos = torch.zeros_like(self.rel_pos)
         self.base_euler = torch.zeros(
             (self.num_envs, 3), device=self.device, dtype=gs.tc_float
@@ -411,7 +394,6 @@ class HoverEnv(
         self._lidar_hist_ray_dirs = None
         self._lidar_hist_ray_valid = None
         self._lidar_hist_ray_ref = None
-        self._lidar_hist_ray_head = None
 
         # 设置激光雷达传感器
         self._setup_lidar_sensor()
@@ -421,10 +403,16 @@ class HoverEnv(
         self.num_dynamic_obstacles = getattr(self, "num_dynamic_obstacles", 0)
 
         # 设置观测和动作规格
+        if (self.sector_az_bins, self.sector_el_bins) != (80, 40):
+            raise ValueError('CNN requires 80 azimuth by 40 elevation bins')
+        stride = round(.1 / self.policy_dt)
+        if stride < 1 or abs(stride * self.policy_dt - .1) > 1e-6:
+            raise ValueError('Policy timing must support 100 ms history spacing')
+        self._policy_lags = torch.arange(5, 0, -1, device=self.device) * stride
+        self._policy_frames = torch.zeros(self.num_envs, 5*stride+1, 3218, device=self.device)
         self.observation_spec = ObsSpec(
             num_envs=self.num_envs,
             lidar_sector_dim=self.lidar_sector_dim,
-            dyn_obs_max_count=self.dyn_obs_max_count,
             device=str(self.device),
         )
         self.action_spec = ActionSpec(
@@ -492,14 +480,8 @@ class HoverEnv(
         if len(envs_idx) == 0:
             return
 
-        if success_mask is None:
-            prev_success = torch.zeros(
-                (len(envs_idx),), device=self.device, dtype=torch.bool
-            )
-        else:
-            prev_success = success_mask[envs_idx].to(dtype=torch.bool)
-        if hasattr(self, "_record_episode_success"):
-            self._record_episode_success(prev_success)
+        if success_mask is not None:
+            self._record_episode_success(success_mask[envs_idx])
 
         # 采样在障碍物区域外的重生位置
         respawn_pos = self._sample_respawn_outside_obstacle_region(envs_idx)
@@ -529,11 +511,15 @@ class HoverEnv(
         self.actions[envs_idx] = 0.0
         self.last_actions[envs_idx] = 0.0
         self.episode_length_buf[envs_idx] = 0
+        self._policy_frames[envs_idx] = 0
         # 重置四轴混频器
         self.quad_mixer.reset(envs_idx)
 
         # 处理回合奖励统计
         self.extras["episode"] = {}
+        if success_mask is not None:
+            for name in ('target_reached','static_collision','crash','world_boundary_violation','timeout'):
+                self.extras['episode'][name + '_rate'] = self.termination_reasons[name][envs_idx].float().mean().item()
         for key in self.episode_sums:
             # 计算并存储平均奖励，单位为每秒奖励值
             self.extras["episode"]["rew_" + key] = torch.mean(
@@ -556,16 +542,30 @@ class HoverEnv(
             self.extras["episode"]["curriculum_success_rate"] = float(
                 self._get_curriculum_success_rate()
             )
+            if hasattr(self, "_get_curriculum_phase"):
+                phase_name = str(self._get_curriculum_phase())
+                phase_to_id = {
+                    "goal_distance": 0.0,
+                    "density": 1.0,
+                    "disabled": -1.0,
+                }
+                self.extras["episode"]["curriculum_phase"] = float(
+                    phase_to_id.get(phase_name, -2.0)
+                )
+            if hasattr(self, "_get_curriculum_goal_distance_m"):
+                self.extras["episode"]["curriculum_goal_distance_m"] = float(
+                    self._get_curriculum_goal_distance_m()
+                )
+            if hasattr(self, "_get_curriculum_goal_x_range"):
+                x_lo, x_hi = self._get_curriculum_goal_x_range()
+                self.extras["episode"]["curriculum_goal_x_range"] = float(x_hi - x_lo)
+                self.extras["episode"]["curriculum_goal_x_range_min"] = float(x_lo)
+                self.extras["episode"]["curriculum_goal_x_range_max"] = float(x_hi)
 
-        # 重置时显式初始化当前/下一目标，避免首帧使用历史 next_commands。
-        curr_goals = self._sample_goal_uniform(len(envs_idx))
-        next_goals = self._sample_goal_uniform(len(envs_idx))
-        self.commands[envs_idx, :3] = curr_goals
-        self.next_commands[envs_idx, :3] = next_goals
+        self._reset_command_targets(envs_idx)
 
         # 更新相对位置状态
         self.rel_pos = self.commands - self.base_pos
-        self.next_rel_pos = self.next_commands - self.base_pos
         self.last_rel_pos = self.commands - self.last_base_pos
 
         # 重置激光雷达扫描缓存
@@ -574,38 +574,34 @@ class HoverEnv(
         self._lidar_hist_valid[envs_idx] = False
         self._lidar_hist_head[envs_idx] = 0
 
-    def on_iteration_end(self):
-        promoted = False
-        if hasattr(self, "_maybe_promote_curriculum_stage"):
-            promoted = bool(self._maybe_promote_curriculum_stage())
+    def on_iteration_end(self, iteration):
+        period = self.static_obs_cfg['map_iterations']
+        if not self._maybe_promote_curriculum_stage() and not (period and iteration % period == 0):
+            return False
+        self.refresh_map()
+        return True
 
-        refresh_policy = str(
-            self.static_obs_cfg.get("refresh_policy", "on_curriculum_upgrade")
-        ).lower()
-        if refresh_policy == "every_iteration":
-            refresh_static_map = True
-        elif refresh_policy == "never":
-            refresh_static_map = False
-        else:
-            # Default: only refresh static map when curriculum stage is promoted.
-            refresh_static_map = promoted
+    def curriculum_state(self):
+        return dict(distances=self.goal_distance_stages_m, counts=self.static_curriculum_stages,
+                    distance=self.goal_distance_stage_idx, density=self.static_curriculum_stage_idx,
+                    history=list(self._curriculum_success_history))
 
-        if refresh_static_map:
-            # 将共享障碍物位置设置为None
-            self._shared_obstacle_positions = None
-            # 重置所有环境ID对应的静态障碍物
-            self._reset_static_obstacles(self._all_env_ids_tensor)
+    def restore_curriculum(self, state):
+        d, n = state['distance'], state['density']
+        if (state['distances'] != self.goal_distance_stages_m or state['counts'] != self.static_curriculum_stages
+                or not 0 <= d < len(self.goal_distance_stages_m) or not 0 <= n < len(self.static_curriculum_stages)
+                or (n and d != len(self.goal_distance_stages_m)-1)):
+            raise ValueError('Incompatible navigation curriculum')
+        self.goal_distance_stage_idx, self.static_curriculum_stage_idx = d, n
+        self.current_goal_distance_m = self.goal_distance_stages_m[d]
+        self.current_static_obstacle_count = self.static_curriculum_stages[n]
+        self._curriculum_success_history.clear()
+        self._curriculum_success_history.extend(state['history'])
+        self.refresh_map()
 
-        # 检查是否需要在每次迭代结束时重置动态障碍物，并确保启用了动态障碍物
-        if bool(self.dynamic_obs_cfg.get("reset_each_iteration", True)) and getattr(
-            self, "enable_dynamic_obstacles", False
-        ):
-            # 重置动态障碍物
-            self._reset_dynamic_obstacles()
-
-        # 如果需要，重建激光雷达网格
+    def refresh_map(self):
+        self._reset_static_obstacles(self._all_env_ids_tensor)
         self._rebuild_lidar_mesh_if_needed(self._all_env_ids_tensor)
-        # 使激光雷达扫描缓存失效
         self._invalidate_lidar_scan_cache()
 
     def reset(self) -> TensorDict:

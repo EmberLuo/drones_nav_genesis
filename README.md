@@ -1,140 +1,55 @@
-# DRONES_NAV_GENESIS
+# drones_nav_genesis
 
-A drone navigation project using Genesis simulator and reinforcement learning.
+每回合只有一个固定三维终点。策略根据 17 维状态和 Mid360 历史点云扇区，输出总推力和机体系角速度。地图生成时的安全通道不输入策略。当前 CNN + GRU 模型为 v5，旧 MLP 权重不能直接续训。
 
-## Environment Setup
+## 时序策略
 
-### Option A: One-click Bootstrap (Recommended)
+每个决策时刻取当前扇区图与状态，另取过去 500、400、300、200、100 ms 的五组观测。每组为 17 维状态、3200 维扇区图和 1 个有效标记。各扇区图本身已融合多次扫描，相邻图有重叠。重置只清空对应实例的历史，空帧跳过 GRU 更新。每条 PPO 样本都保留完整窗口，打乱批次时仍在窗口内部按时序反向传播。每次从零隐状态重算窗口，计算与显存开销随窗口增长。
 
-```bash
-# Default: env=drones_nav, python=3.11
-bash scripts/start_env.sh
-```
+Actor 和 Critic 各有独立 CNN、GRU 和融合层。同一分支各时刻共享 CNN，方位轴环形填充。历史图特征加状态投影后经 GRUCell 输出 128 维记忆，与当前图特征 128 维和状态 17 维拼为 273 维。Actor 输出四维 Beta 动作分布，Critic 输出标量价值。
 
-Useful flags:
+## 本机使用
 
-```bash
-# Create with custom env name/python version
-bash scripts/start_env.sh -n drones_nav_py311 -p 3.11
+在仓库根目录运行。当前环境使用 Python 3.11.14、[Genesis 1.4.5](https://github.com/Genesis-Embodied-AI/genesis-world/releases/tag/v1.4.5)、PyTorch 2.10.0 和 Warp 1.11.1。scripts/start_env.sh 供新建环境使用。
 
-# If env exists, remove and recreate
-bash scripts/start_env.sh --recreate
+~~~bash
+conda activate drones_nav_genesis
+python -m pip check
+python tests/navigation_maps.py
+PYTHONPATH=. python tests/navigation_cpu.py
+PYTHONPATH=. python tests/network_history.py
+python drones_train.py --device cpu -B 4 --max_iterations 10
+~~~
 
-# Skip smoke check imports
-bash scripts/start_env.sh --skip-check
-```
+显卡空闲时可运行下列训练。-B 为并行数，按显存调节。-e 指定日志名称，默认为 navigation3d。所有运行共用 config/envs/navigation.yaml 和 config/train/navigation.yaml 的任务定义。
 
-### Option B: Manual Setup
+~~~bash
+python drones_train.py --device cuda:0 -B 64 --max_iterations 3000 --seed 42
+~~~
 
-#### 1. Create Conda Environment
+将 RUN 改成实际训练目录名。只加载自己信任的配置和权重。恢复会读取模型、优化器、迭代数、课程阶段和成功窗口，并生成新地图。max_iterations 为目标总迭代数。旧场景的权重没有按新动作标定和新观测训练，应重新训练。
 
-```bash
-# Create a new conda environment with Python 3.11
-conda create -n drones_nav python=3.11
-conda activate drones_nav
-```
+~~~bash
+RUN=navigation3d_YYYY-MM-DD_HH-MM-SS-ffffff
+python drones_train.py --resume_ckpt logs/$RUN/model_100.pt --max_iterations 3000
+python drones_eval.py -e "$RUN" --headless --seed 10042 --num_episodes 100
+python drones_eval.py -e "$RUN" --headless --seed 10042 --num_episodes 100 --final_stage
+~~~
 
-#### 2. Install Genesis
+每回合重采样地图位置，障碍尺寸在创建场景时随机确定。默认使用断点难度，--final_stage 强制最难地图。输出 JSON 中 crash 包含 static_collision 等原因，不能相加。去掉 --headless 可显示场景，--record 启用录像。画面录制相机不参与策略决策。
 
-```bash
-pip install genesis-world==0.3.13
-```
+## 地图和课程
 
-#### 3. Install LidarSensor
+并行实例共享 40 × 10 × 4.5 米的三维地图与雷达网格，起终点各自随机。方箱、有限高圆柱、球和圆锥混合排列，每批候选位置中四分之一贴地，其余随机悬空。物理接触关闭，500 Hz 检测半径 0.2 米的机体球与实体的三维相交，安全奖励使用相同的表面距离。控制 50 Hz，15 秒超时，目标阈值 0.5 米。
 
-LidarSensor provides the LiDAR sensor implementation for obstacle detection.
+1. 保持 4 个障碍，沿 x 方向的目标带上沿相对 -19.1 米依次推进 3、6、12、22、30、38.5 米。目标带宽 0.5 米，目标高度范围从 0.8～1.2 米逐步扩展到 0.8～3.6 米。
+2. 维持最远目标，将障碍数量依次增至 12、24、40、64、88。总数包含横跨全宽的两类障碍。12 个起加入顶高 2.15 米的低墙，24 个起再加入下沿 1.85 米的悬空横梁。机体中心须先升至 2.35 米以上，再降到 1.65 米以下。
+3. 每轮训练结束检查最近 512 个完成回合，成功率至少 80% 晋级并清空窗口。晋级或每 100 轮更换地图并重置所有实例。手动重置和被换图中断的回合不计入窗口。
 
-```bash
-# Install required dependencies
-pip install warp-lang[extras] taichi yourdfpy
+生成器保护完整起终点横带以及连接两带的随机折线。以膨胀的三维轴对齐包围盒覆盖每个障碍，逐段检查路线，沿线为半径 0.2 米的机体留出额外 0.2 米净空。放置失败会报错。策略看不到这条折线。保证范围限于默认静态地图的几何连通性，飞行时限、控制能力和策略成功率需通过独立评测确认。
 
-# Install LidarSensor in editable mode
-cd LidarSensor
-pip install -e .
-```
+地图测试使用独立的分离轴判断，覆盖 11 档课程各 100 个种子。CPU 仿真测试核对实体尺寸、越墙与下穿的碰撞和奖励。
 
-#### 4. Install point_rl
+## 传感器扩展
 
-point_rl is a TensorDict/TorchRL-based PPO implementation for reinforcement learning training.
-
-#### Option A: One-click Install (Recommended)
-
-```bash
-bash point_rl/scripts/install_point_rl.sh
-```
-
-#### Option B: Manual Install
-
-```bash
-# 1. Build and install tensordict C++ extension
-pip install --no-deps --force-reinstall point_rl/vendor/tensordict
-
-# 2. Build and install torchrl C++ extension
-pip install --no-deps --force-reinstall point_rl/vendor/rl
-
-# 3. Install point_rl itself
-pip install -e point_rl
-```
-
-#### 5. Verify Installation
-
-```bash
-# Verify tensordict and torchrl installation
-python -c "import tensordict, torchrl; import tensordict._tensordict; import torchrl._torchrl; print('OK')"
-
-# Run minimal training example
-python -m point_rl.examples.train_minimal
-```
-
-## Project Structure
-
-```text
-drones_nav_genesis/
-├── drones_train.py      # Main training script
-├── drones_eval.py       # Evaluation script
-├── envs/                # Environment definitions
-├── point_rl/            # RL training library
-│   ├── point_rl/        # Core library
-│   ├── examples/        # Usage examples
-│   └── scripts/        # Installation scripts
-├── LidarSensor/         # LiDAR sensor implementation
-└── logs/                # Training logs and checkpoints
-```
-
-## Quick Start
-
-### Training
-
-```bash
-python drones_train.py -e experiment_name -B 1024 --max_iterations 800
-```
-
-### Evaluation
-
-```bash
-python drones_eval.py -e experiment_name --ckpt 800
-```
-
-### Evaluation Debug (History / Sector-Nearest)
-
-Policy-step frequency is controlled by the environment timing (`dt=0.001`, `hold_steps=20`), so policy/debug update is typically `50 Hz`.
-
-```bash
-# Draw 3200-sector history nearest points in Genesis viewer
-python drones_eval.py -e experiment_name --ckpt 800 \
-  --genesis_draw_sector_nearest
-
-# Live matplotlib debug (history cloud + sector-nearest cloud), update every policy step
-python drones_eval.py -e experiment_name --ckpt 800 \
-  --plot_enable --plot_start_step 1 --plot_stride_policy 1 --plot_frame both
-
-# Save synchronized debug arrays to NPZ
-python drones_eval.py -e experiment_name --ckpt 800 \
-  --plot_enable --plot_save_npz --plot_start_step 1 --plot_stride_policy 1
-```
-
-NPZ default output directory:
-
-```text
-logs/<experiment_timestamp>/eval_debug_npz/
-```
+Mid360 每帧 20,000 条射线，历史 10 Hz、5 帧，聚合到 80 × 40 扇区。环境重置时立即产生首帧。可在 envs/scenario/observations.py 的 ObsSpec 与 _build_obs_tensordict 中接入双目或深度观测，同时更新策略编码器和 drones_train.py 中的输入检查。当前未启用相机导航。

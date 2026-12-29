@@ -107,6 +107,11 @@ class RewardMixin:
         return rew
 
     def _min_static_obstacle_distance(self) -> torch.Tensor:
+        if self.reward_cfg.get("geometry_esdf", False):
+            idx = getattr(self, 'active_static_obstacle_indices', None)
+            if not self.enable_static_obstacles or idx is None or idx.numel() == 0:
+                return self.base_pos.new_full((self.num_envs,), float("inf"))
+            return self._static_distances().amin(dim=1)
         if hasattr(self, "_get_lidar_min_distance_m"):
             return self._get_lidar_min_distance_m()
         # Fallback for legacy implementations.
@@ -136,7 +141,7 @@ class RewardMixin:
         min_distances = torch.minimum(min_static, min_dynamic)
         esdf_lambda = self.reward_cfg.get("esdf_lambda", 1.0)
         k = self.reward_cfg.get("esdf_k", 2.0)
-        return esdf_lambda * (1.0 - torch.exp(-k * min_distances.square()))
+        return -esdf_lambda * torch.exp(-k * min_distances.square())
 
     def _reward_vel(self):
         v_max = self.reward_cfg.get("v_max", 10.0)

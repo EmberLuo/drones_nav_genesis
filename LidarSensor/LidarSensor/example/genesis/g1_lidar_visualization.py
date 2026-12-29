@@ -168,7 +168,6 @@ class GenesisG1LidarVisualizer:
                 ),
                 vis_options=gs.options.VisOptions(n_rendered_envs=min(self.num_envs, 4)),
                 rigid_options=gs.options.RigidOptions(
-                    dt=self.dt,
                     constraint_solver=gs.constraint_solver.Newton,
                 ),
                 show_viewer=False,
@@ -181,14 +180,13 @@ class GenesisG1LidarVisualizer:
                     gravity=(0.0, 0.0, -9.81)
                 ),
                 viewer_options=gs.options.ViewerOptions(
-                    max_FPS=int(0.5 / self.dt),
+                    refresh_rate=int(0.5 / self.dt),
                     camera_pos=(4.0, 2.0, 3.0),
                     camera_lookat=(0.0, 0.0, 1.0),
                     camera_fov=50,
                 ),
                 vis_options=gs.options.VisOptions(n_rendered_envs=min(self.num_envs, 4)),
                 rigid_options=gs.options.RigidOptions(
-                    dt=self.dt,
                     constraint_solver=gs.constraint_solver.Newton,
                 ),
                 show_viewer=True,

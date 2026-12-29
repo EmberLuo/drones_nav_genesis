@@ -374,8 +374,8 @@ class LidarSensor(BaseSensor):
         ray_vectors = ray_vectors.reshape(self.num_rays, 1, 3)
         normalized_rays = ray_vectors / torch.norm(ray_vectors, dim=2, keepdim=True)
 
-        # Update by recreating the warp array
-        self.ray_vectors = wp.from_torch(normalized_rays, dtype=wp.vec3)
+        # The captured Warp graph retains the original storage address.
+        wp.to_torch(self.ray_vectors).copy_(normalized_rays)
 
     def create_render_graph_pointcloud(self):
         """Create the warp computation graph for point cloud rendering"""
@@ -593,9 +593,9 @@ class LidarSensor(BaseSensor):
         """Update sensor and return point cloud data"""
         self.sensor_t += self.env_dt
         # Update ray vectors if needed
-        if self.sensor_t > self.update_dt:
+        if self.sensor_t + 1e-10 >= self.update_dt:
             self.update_ray_vectors()
-            self.sensor_t = 0.001
+            self.sensor_t = max(0.0, self.sensor_t - self.update_dt)
 
         # Execute rendering
         if self.graph is not None:

@@ -12,40 +12,38 @@ class DummyEnv:
     def __init__(self, num_envs=2, device="cpu"):
         self.num_envs = int(num_envs)
         self.device = torch.device(device)
-        self._state_dim = 14
+        self._state_dim = 17
         self._lidar_dim = PPO.LIDAR_VECTOR_DIM
-        self._dyn_shape = (8, 9)
+        self._history_shape = (5, 3218)
 
         self.observation_spec = CompositeSpec(
             {
-                "agents": CompositeSpec(
+                "observation": CompositeSpec(
                     {
-                        "observation": CompositeSpec(
-                            {
-                                "state": UnboundedContinuousTensorSpec((self._state_dim,), device=device),
-                                "lidar": UnboundedContinuousTensorSpec((self._lidar_dim,), device=device),
-                                "dynamic_obstacle": UnboundedContinuousTensorSpec(self._dyn_shape, device=device),
-                            }
-                        )
+                        "state": UnboundedContinuousTensorSpec((self._state_dim,), device=device),
+                        "lidar": UnboundedContinuousTensorSpec((self._lidar_dim,), device=device),
+                        "history": UnboundedContinuousTensorSpec(self._history_shape, device=device),
                     }
-                ).expand(self.num_envs)
+                )
             },
             shape=[self.num_envs],
             device=device,
         )
         self.action_spec = CompositeSpec(
             {
-                "agents": CompositeSpec({"action": UnboundedContinuousTensorSpec((1, 4), device=device)})
-            }
-        ).expand(self.num_envs)
+                "action": UnboundedContinuousTensorSpec((4,), device=device),
+            },
+            shape=[self.num_envs],
+            device=device,
+        )
 
     def _obs(self) -> TensorDict:
         return TensorDict(
             {
-                ("agents", "observation", "state"): torch.zeros(self.num_envs, self._state_dim, device=self.device),
-                ("agents", "observation", "lidar"): torch.zeros(self.num_envs, self._lidar_dim, device=self.device),
-                ("agents", "observation", "dynamic_obstacle"): torch.zeros(
-                    self.num_envs, *self._dyn_shape, device=self.device
+                ("observation", "state"): torch.zeros(self.num_envs, self._state_dim, device=self.device),
+                ("observation", "lidar"): torch.zeros(self.num_envs, self._lidar_dim, device=self.device),
+                ("observation", "history"): torch.zeros(
+                    self.num_envs, *self._history_shape, device=self.device
                 ),
             },
             batch_size=[self.num_envs],
@@ -58,12 +56,12 @@ class DummyEnv:
     def step(self, action_td: TensorDict) -> TensorDict:
         _ = action_td
         next_obs = self._obs()
-        next_obs.set(("agents", "reward"), torch.rand(self.num_envs, 1, device=self.device))
+        next_obs.set("reward", torch.rand(self.num_envs, 1, device=self.device))
         terminated = torch.zeros(self.num_envs, 1, dtype=torch.bool, device=self.device)
         truncated = torch.zeros(self.num_envs, 1, dtype=torch.bool, device=self.device)
-        next_obs.set(("terminated"), terminated)
-        next_obs.set(("truncated"), truncated)
-        next_obs.set(("done"), terminated | truncated)
+        next_obs.set("terminated", terminated)
+        next_obs.set("truncated", truncated)
+        next_obs.set("done", terminated | truncated)
         return TensorDict({"next": next_obs}, batch_size=[self.num_envs], device=self.device)
 
 

@@ -10,10 +10,10 @@ from ..storage.rollout_storage import RolloutStorage
 
 class OnPolicyRunner:
     REQUIRED_NEXT_KEYS = (
-        ("next", "agents", "observation", "state"),
-        ("next", "agents", "observation", "lidar"),
-        ("next", "agents", "observation", "dynamic_obstacle"),
-        ("next", "agents", "reward"),
+        ("next", "observation", "state"),
+        ("next", "observation", "lidar"),
+        ("next", "observation", "history"),
+        ("next", "reward"),
         ("next", "done"),
         ("next", "terminated"),
         ("next", "truncated"),
@@ -81,8 +81,8 @@ class OnPolicyRunner:
 
     def _process_env_step(self, tensordict):
         """Process environment step info for logging."""
-        rewards = tensordict.get(("agents", "reward"), torch.tensor(0.0))
-        dones = tensordict.get(("done"), torch.tensor(False))
+        rewards = tensordict.get("reward", torch.tensor(0.0))
+        dones = tensordict.get("done", torch.tensor(False))
 
         # Handle scalar rewards
         if not isinstance(rewards, torch.Tensor):
@@ -250,6 +250,11 @@ class OnPolicyRunner:
                         self._tb_writer.add_scalar(tag, float(sum(values) / len(values)), step)
             self._tb_writer.flush()
 
+    def reset_rollout(self):
+        self._last_obs = self.env.reset()
+        self._cur_reward_sum.zero_()
+        self._cur_episode_length.zero_()
+
     def save(self, path: str):
         dirpath = os.path.dirname(path)
         if dirpath:
@@ -262,6 +267,9 @@ class OnPolicyRunner:
         }
         if hasattr(self.policy, "arch_version"):
             ckpt["arch_version"] = self.policy.arch_version
+        raw = getattr(self.env, 'raw_env', lambda: None)()
+        if hasattr(raw, 'curriculum_state'):
+            ckpt['curriculum'] = raw.curriculum_state()
         torch.save(
             ckpt,
             path,
@@ -287,6 +295,10 @@ class OnPolicyRunner:
         if "optimizer_state_dict" in ckpt and hasattr(self.policy, "optimizer"):
             self.policy.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         self._iter = ckpt.get("iteration", 0)
+        raw = getattr(self.env, 'raw_env', lambda: None)()
+        if 'curriculum' in ckpt and hasattr(raw, 'restore_curriculum'):
+            raw.restore_curriculum(ckpt['curriculum'])
+            self.reset_rollout()
 
     def close(self):
         if self._tb_writer is not None:

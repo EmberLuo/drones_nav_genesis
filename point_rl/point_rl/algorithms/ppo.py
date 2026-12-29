@@ -10,9 +10,9 @@ from ..modules.distributions import IndependentBeta, IndependentBoundedNormal
 from ..modules.networks import (
     BetaActor,
     GaussianActor,
-    make_dynamic_obstacle_vector_encoder,
+    HistoryEncoder,
     make_feature_fusion_mlp,
-    make_lidar_vector_encoder,
+    SectorCNN,
 )
 from ..utils.rl_ops import EmpiricalNormalization, GAE, ValueNorm, make_batch
 
@@ -20,21 +20,21 @@ LIDAR_VECTOR_DIM = 3200
 
 
 class PPO(nn.Module):
-    ARCH_VERSION = "lidar_vec_dynobs9_topk_goalframe_v3"
+    ARCH_VERSION = "sector_cnn_gru5_state17_v5"
     POLICY_API_VERSION = "v2"
     LIDAR_VECTOR_DIM = LIDAR_VECTOR_DIM
 
     REQUIRED_OBS_KEYS = (
-        ("agents", "observation", "state"),
-        ("agents", "observation", "lidar"),
-        ("agents", "observation", "dynamic_obstacle"),
+        ("observation", "state"),
+        ("observation", "lidar"),
+        ("observation", "history"),
     )
 
     REQUIRED_NEXT_KEYS = (
-        ("next", "agents", "observation", "state"),
-        ("next", "agents", "observation", "lidar"),
-        ("next", "agents", "observation", "dynamic_obstacle"),
-        ("next", "agents", "reward"),
+        ("next", "observation", "state"),
+        ("next", "observation", "lidar"),
+        ("next", "observation", "history"),
+        ("next", "reward"),
         ("next", "done"),
         ("next", "terminated"),
         ("next", "truncated"),
@@ -63,43 +63,39 @@ class PPO(nn.Module):
         except TypeError:
             dummy_input = observation_spec.zero()
 
-        lidar_example = dummy_input.get(("agents", "observation", "lidar"))
+        lidar_example = dummy_input.get(("observation", "lidar"))
         if lidar_example.dim() != 2 or int(lidar_example.shape[-1]) != self.LIDAR_VECTOR_DIM:
             raise RuntimeError(
                 f"This network requires vectorized lidar with shape (N, {self.LIDAR_VECTOR_DIM}), "
                 f"but got shape={tuple(lidar_example.shape)}."
             )
 
-        state_example = dummy_input.get(("agents", "observation", "state"))
-        dyn_example = dummy_input.get(("agents", "observation", "dynamic_obstacle"))
+        state_example = dummy_input.get(("observation", "state"))
         self.state_dim = int(state_example.shape[-1])
-        self.dyn_shape = tuple(int(x) for x in dyn_example.shape[-2:])
+        if self.state_dim != 17 or dummy_input['observation', 'history'].shape[-2:] != (5, 3218):
+            raise ValueError('Expected state[17] and history[5, 3218]')
 
         action_shape = None
         try:
-            action_shape = action_spec[("agents", "action")].shape
+            action_shape = action_spec["action"].shape
         except Exception:
             action_shape = getattr(action_spec, "shape", None)
 
         if action_shape is None:
             raise ValueError("Unable to infer action shape from action_spec.")
 
-        if len(action_shape) >= 2:
-            self.n_agents = int(action_shape[-2])
-            self.action_dim = int(action_shape[-1])
-        elif len(action_shape) == 1:
-            self.n_agents = 1
+        if len(action_shape) >= 1:
             self.action_dim = int(action_shape[-1])
         else:
             raise ValueError(f"Unsupported action shape: {action_shape}")
 
         # Separate actor/critic backbones (same architecture, independent params).
-        self.actor_lidar_encoder = make_lidar_vector_encoder().to(self.device)
-        self.actor_dynamic_encoder = make_dynamic_obstacle_vector_encoder().to(self.device)
+        self.actor_lidar_encoder = SectorCNN().to(self.device)
+        self.actor_history_encoder = HistoryEncoder().to(self.device)
         self.actor_fusion = make_feature_fusion_mlp().to(self.device)
 
-        self.critic_lidar_encoder = make_lidar_vector_encoder().to(self.device)
-        self.critic_dynamic_encoder = make_dynamic_obstacle_vector_encoder().to(self.device)
+        self.critic_lidar_encoder = SectorCNN().to(self.device)
+        self.critic_history_encoder = HistoryEncoder().to(self.device)
         self.critic_fusion = make_feature_fusion_mlp().to(self.device)
 
         action_dist = str(self.cfg.action_distribution).lower()
@@ -116,17 +112,13 @@ class PPO(nn.Module):
         if self.cfg.obs_normalization:
             self.actor_state_norm = EmpiricalNormalization(self.state_dim).to(self.device)
             self.actor_lidar_norm = EmpiricalNormalization(self.LIDAR_VECTOR_DIM).to(self.device)
-            self.actor_dynamic_norm = EmpiricalNormalization(self.dyn_shape).to(self.device)
             self.critic_state_norm = EmpiricalNormalization(self.state_dim).to(self.device)
             self.critic_lidar_norm = EmpiricalNormalization(self.LIDAR_VECTOR_DIM).to(self.device)
-            self.critic_dynamic_norm = EmpiricalNormalization(self.dyn_shape).to(self.device)
         else:
             self.actor_state_norm = nn.Identity()
             self.actor_lidar_norm = nn.Identity()
-            self.actor_dynamic_norm = nn.Identity()
             self.critic_state_norm = nn.Identity()
             self.critic_lidar_norm = nn.Identity()
-            self.critic_dynamic_norm = nn.Identity()
 
         self.value_norm = ValueNorm(1).to(self.device)
         self.gae = GAE(self.cfg.gamma, self.cfg.lam)
@@ -145,57 +137,43 @@ class PPO(nn.Module):
 
     def _extract_obs(self, tensordict, next_obs: bool = False):
         if next_obs:
-            prefix = ("next", "agents", "observation")
+            prefix = ("next", "observation")
         else:
-            prefix = ("agents", "observation")
+            prefix = ("observation",)
         state = tensordict[prefix + ("state",)]
         lidar = tensordict[prefix + ("lidar",)]
-        dynamic = tensordict[prefix + ("dynamic_obstacle",)]
-        return state, lidar, dynamic
+        history = tensordict[prefix + ("history",)]
+        return state, lidar, history
 
     @staticmethod
-    def _flatten_obs_batch(state, lidar, dynamic):
+    def _flatten_obs_batch(state, lidar, history):
         batch_shape = state.shape[:-1]
         state_flat = state.reshape(-1, state.shape[-1])
         lidar_flat = lidar.reshape(-1, lidar.shape[-1])
-        dynamic_flat = dynamic.reshape(-1, dynamic.shape[-2], dynamic.shape[-1])
-        return batch_shape, state_flat, lidar_flat, dynamic_flat
+        history_flat = history.reshape(-1, history.shape[-2], history.shape[-1])
+        return batch_shape, state_flat, lidar_flat, history_flat
 
-    def _normalize_actor_obs(self, state, lidar, dynamic, update_obs_stats: bool):
-        if self.cfg.obs_normalization:
-            if update_obs_stats:
-                self.actor_state_norm.update(state)
-                self.actor_lidar_norm.update(lidar)
-                self.actor_dynamic_norm.update(dynamic)
-            state = self.actor_state_norm(state)
-            lidar = self.actor_lidar_norm(lidar)
-            dynamic = self.actor_dynamic_norm(dynamic)
-        return state, lidar, dynamic
+    def _encode(self, state, lidar, history, update, state_norm, lidar_norm, cnn, memory, fusion):
+        if update and self.cfg.obs_normalization:
+            state_norm.update(state)
+            lidar_norm.update(lidar)
+        valid = history[..., -1].bool()
+        past = history[..., :-1].masked_fill(~valid.unsqueeze(-1), 0.)
+        states = state_norm(torch.cat([past[..., :17], state[:, None]], dim=1))
+        images = lidar_norm(torch.cat([past[..., 17:], lidar[:, None]], dim=1))
+        features = cnn(images.flatten(0, 1)).reshape(state.size(0), 6, 128)
+        latent = memory(features[:, :-1], states[:, :-1], valid)
+        return fusion(torch.cat([features[:, -1], states[:, -1], latent], -1))
 
-    def _normalize_critic_obs(self, state, lidar, dynamic, update_obs_stats: bool):
-        if self.cfg.obs_normalization:
-            if update_obs_stats:
-                self.critic_state_norm.update(state)
-                self.critic_lidar_norm.update(lidar)
-                self.critic_dynamic_norm.update(dynamic)
-            state = self.critic_state_norm(state)
-            lidar = self.critic_lidar_norm(lidar)
-            dynamic = self.critic_dynamic_norm(dynamic)
-        return state, lidar, dynamic
+    def _encode_actor(self, state, lidar, history, update_obs_stats):
+        return self._encode(state, lidar, history, update_obs_stats, self.actor_state_norm,
+                            self.actor_lidar_norm, self.actor_lidar_encoder,
+                            self.actor_history_encoder, self.actor_fusion)
 
-    def _encode_actor(self, state, lidar, dynamic, update_obs_stats: bool):
-        state, lidar, dynamic = self._normalize_actor_obs(state, lidar, dynamic, update_obs_stats)
-        lidar_feature = self.actor_lidar_encoder(lidar)
-        dynamic_feature = self.actor_dynamic_encoder(dynamic)
-        fusion_input = torch.cat([lidar_feature, state, dynamic_feature], dim=-1)
-        return self.actor_fusion(fusion_input)
-
-    def _encode_critic(self, state, lidar, dynamic, update_obs_stats: bool):
-        state, lidar, dynamic = self._normalize_critic_obs(state, lidar, dynamic, update_obs_stats)
-        lidar_feature = self.critic_lidar_encoder(lidar)
-        dynamic_feature = self.critic_dynamic_encoder(dynamic)
-        fusion_input = torch.cat([lidar_feature, state, dynamic_feature], dim=-1)
-        return self.critic_fusion(fusion_input)
+    def _encode_critic(self, state, lidar, history, update_obs_stats):
+        return self._encode(state, lidar, history, update_obs_stats, self.critic_state_norm,
+                            self.critic_lidar_norm, self.critic_lidar_encoder,
+                            self.critic_history_encoder, self.critic_fusion)
 
     def _build_action_distribution(self, actor_feature):
         if self.action_distribution == "beta":
@@ -225,9 +203,9 @@ class PPO(nn.Module):
         entropy = torch.nan_to_num(entropy, nan=0.0, posinf=0.0, neginf=0.0)
         return entropy
 
-    def _value_from_obs(self, state, lidar, dynamic, update_obs_stats: bool):
-        batch_shape, state_flat, lidar_flat, dynamic_flat = self._flatten_obs_batch(state, lidar, dynamic)
-        critic_feature = self._encode_critic(state_flat, lidar_flat, dynamic_flat, update_obs_stats=update_obs_stats)
+    def _value_from_obs(self, state, lidar, history, update_obs_stats: bool):
+        batch_shape, state_flat, lidar_flat, history_flat = self._flatten_obs_batch(state, lidar, history)
+        critic_feature = self._encode_critic(state_flat, lidar_flat, history_flat, update_obs_stats=update_obs_stats)
         value_flat = self.critic_head(critic_feature)
         return value_flat.reshape(*batch_shape, 1)
 
@@ -236,8 +214,8 @@ class PPO(nn.Module):
         if update_obs_stats is None:
             update_obs_stats = bool(self.training and self.cfg.obs_normalization)
 
-        state, lidar, dynamic = self._extract_obs(tensordict, next_obs=False)
-        actor_feature = self._encode_actor(state, lidar, dynamic, update_obs_stats=update_obs_stats)
+        state, lidar, history = self._extract_obs(tensordict, next_obs=False)
+        actor_feature = self._encode_actor(state, lidar, history, update_obs_stats=update_obs_stats)
         action_dist = self._build_action_distribution(actor_feature)
 
         if deterministic:
@@ -247,10 +225,10 @@ class PPO(nn.Module):
 
         log_prob = action_dist.log_prob(action)
         log_prob = torch.nan_to_num(log_prob, nan=0.0, posinf=0.0, neginf=0.0)
-        value = self._value_from_obs(state, lidar, dynamic, update_obs_stats=update_obs_stats)
+        value = self._value_from_obs(state, lidar, history, update_obs_stats=update_obs_stats)
 
-        tensordict["agents", "action_normalized"] = action
-        tensordict["agents", "action"] = action
+        tensordict["action_normalized"] = action
+        tensordict["action"] = action
         tensordict["sample_log_prob"] = log_prob
         tensordict["state_value"] = value
         return tensordict
@@ -262,10 +240,10 @@ class PPO(nn.Module):
         self._require_keys(tensordict, self.REQUIRED_NEXT_KEYS, "PPO.update")
 
         with torch.no_grad():
-            next_state, next_lidar, next_dynamic = self._extract_obs(tensordict, next_obs=True)
-            next_values = self._value_from_obs(next_state, next_lidar, next_dynamic, update_obs_stats=False)
+            next_state, next_lidar, next_history = self._extract_obs(tensordict, next_obs=True)
+            next_values = self._value_from_obs(next_state, next_lidar, next_history, update_obs_stats=False)
 
-        rewards = tensordict["next", "agents", "reward"]
+        rewards = tensordict["next", "reward"]
         # Use done, not only terminated: this avoids cross-episode bootstrap with auto-reset envs.
         dones = tensordict["next", "done"]
 
@@ -320,12 +298,12 @@ class PPO(nn.Module):
         )
 
     def _update_minibatch(self, tensordict):
-        state, lidar, dynamic = self._extract_obs(tensordict, next_obs=False)
+        state, lidar, history = self._extract_obs(tensordict, next_obs=False)
 
-        actor_feature = self._encode_actor(state, lidar, dynamic, update_obs_stats=False)
+        actor_feature = self._encode_actor(state, lidar, history, update_obs_stats=False)
         action_dist = self._build_action_distribution(actor_feature)
 
-        actions = tensordict[("agents", "action_normalized")]
+        actions = tensordict["action_normalized"]
         actions = torch.nan_to_num(actions, nan=0.5, posinf=1.0, neginf=0.0)
         actions = actions.clamp(self.cfg.action_eps, 1.0 - self.cfg.action_eps)
 
@@ -354,7 +332,7 @@ class PPO(nn.Module):
         surrogate_clipped = -advantage * torch.clamp(ratio, 1.0 - self.cfg.clip_param, 1.0 + self.cfg.clip_param)
         actor_loss = torch.max(surrogate, surrogate_clipped).mean()
 
-        critic_feature = self._encode_critic(state, lidar, dynamic, update_obs_stats=False)
+        critic_feature = self._encode_critic(state, lidar, history, update_obs_stats=False)
         value = self.critic_head(critic_feature)
         value = torch.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -379,10 +357,10 @@ class PPO(nn.Module):
         feature_params = list(
             itertools.chain(
                 self.actor_lidar_encoder.parameters(),
-                self.actor_dynamic_encoder.parameters(),
+                self.actor_history_encoder.parameters(),
                 self.actor_fusion.parameters(),
                 self.critic_lidar_encoder.parameters(),
-                self.critic_dynamic_encoder.parameters(),
+                self.critic_history_encoder.parameters(),
                 self.critic_fusion.parameters(),
             )
         )

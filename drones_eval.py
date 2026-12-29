@@ -1,3 +1,5 @@
+import json
+import math
 import argparse
 import pickle
 from pathlib import Path
@@ -58,7 +60,7 @@ def get_deterministic_action(policy, obs_td):
     policy.eval()
     with torch.no_grad():
         td = policy.act(obs_td.clone(), deterministic=True)
-    return td["agents", "action"]
+    return td["action"]
 
 
 def build_action_td(
@@ -69,7 +71,7 @@ def build_action_td(
         action = action.unsqueeze(0)
     return TensorDict(
         {
-            ("agents", "action"): action.expand(num_envs, -1).to(device),
+            "action": action.expand(num_envs, -1).to(device),
         },
         batch_size=num_envs,
     )
@@ -100,7 +102,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
 
     core = parser.add_argument_group("Core")
-    core.add_argument("-e", "--exp_name", type=str, default="waypoint_passing")
+    core.add_argument("-e", "--exp_name", type=str, default="navigation3d")
+    core.add_argument('--device', default='cuda:0' if torch.cuda.is_available() else 'cpu')
+    core.add_argument('--headless', action='store_true')
+    core.add_argument('--seed', type=int, default=10042)
+    core.add_argument('--final_stage', action='store_true')
     core.add_argument(
         "--ckpt",
         type=int,
@@ -109,7 +115,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     core.add_argument("--record", action="store_true", default=False)
     core.add_argument(
-        "--num_episodes", type=int, default=0, help="Number of episodes, 0 for infinite."
+        "--num_episodes", type=int, default=10, help="Number of episodes, 0 for infinite."
     )
 
     genesis_debug = parser.add_argument_group("Genesis Debug")
@@ -459,16 +465,20 @@ def main():
             print(f"[plot_enable] matplotlib unavailable, disable plotting: {exc}")
             args.plot_enable = False
 
-    gs.init(logging_level="error")
+    if args.num_episodes < 0 or (args.headless and (args.plot_enable or args.genesis_draw_sector_nearest)):
+        parser.error('Check episode count and disable interactive plots in headless mode')
+    gs.init(seed=args.seed, backend=gs.cpu if args.device == 'cpu' else gs.gpu, logging_level="error")
 
     log_dir = resolve_log_dir(args.exp_name)
     env_cfg, obs_cfg, reward_cfg, command_cfg, train_cfg = pickle.load(
         open(log_dir / "cfgs.pkl", "rb")
     )
+    if "gates" not in env_cfg.get("obstacles", {}).get("static", {}):
+        raise ValueError("Select a 3D navigation run with -e navigation3d. Legacy maps lack 3D geometry.")
     reward_cfg["reward_scales"] = {}
 
     env_cfg.setdefault("scene", {})
-    env_cfg["scene"]["show_target"] = True
+    env_cfg["scene"]["show_target"] = not args.headless
     env_cfg["scene"]["show_camera"] = args.record
     env_cfg["scene"]["max_visualize_fps"] = 60
     env_cfg["scene"]["rendered_envs"] = 1
@@ -479,7 +489,7 @@ def main():
         obs_cfg=obs_cfg,
         reward_cfg=reward_cfg,
         command_cfg=command_cfg,
-        show_viewer=True,
+        show_viewer=not args.headless, device=args.device,
     )
     if args.genesis_draw_sector_nearest:
         # Avoid mixing raw lidar points with sector-nearest debug points.
@@ -490,7 +500,7 @@ def main():
     _, _, _, policy, runner = build_policy_and_runner(
         train_cfg=train_cfg,
         env_adapter=env_adapter,
-        device="cuda:0",
+        device=args.device,
         log_dir=None,
     )
 
@@ -500,7 +510,12 @@ def main():
     print(f"Loading checkpoint: {ckpt_path}")
     runner.load(str(ckpt_path))
 
-    max_sim_step = int(env_cfg["episode"]["length_s"] * env_cfg["scene"]["max_visualize_fps"])
+    if args.final_stage:
+        env.restore_curriculum(dict(env.curriculum_state(), distance=len(env.goal_distance_stages_m)-1,
+                                    density=len(env.static_curriculum_stages)-1, history=[]))
+    max_sim_step = math.ceil(env.max_episode_length / env.hold_steps)
+    counts = dict.fromkeys(('target_reached', 'static_collision', 'crash', 'timeout', 'world_boundary_violation'), 0)
+    completed = 0
     debug_enabled = bool(
         args.genesis_draw_sector_nearest or args.plot_enable or args.plot_save_npz
     )
@@ -517,7 +532,7 @@ def main():
 
     with torch.no_grad():
         if args.record:
-            env.cam.start_recording()
+            env.cam.start_recording(save_to_filename=str(log_dir / 'video.mp4'), fps=1/env.policy_dt)
 
         episode_count = 0
         no_history_warned = False
@@ -532,11 +547,12 @@ def main():
 
             episode_count += 1
             step_count = 0
+            env.refresh_map()
             obs = env.reset()
 
             while step_count < max_sim_step:
                 action = get_deterministic_action(policy, obs)
-                action_td = build_action_td(action, env.num_envs, "cuda:0")
+                action_td = build_action_td(action, env.num_envs, args.device)
                 try:
                     transition = env.step(action_td)
                 except gs.GenesisException as exc:
@@ -636,6 +652,9 @@ def main():
                         )
 
                 if transition["next", "done"].item():
+                    completed += 1
+                    for key in counts:
+                        counts[key] += int(env.termination_reasons[key][0].item())
                     terminated = transition["next", "terminated"].item()
                     truncated = transition["next", "truncated"].item()
 
@@ -643,26 +662,20 @@ def main():
                         reasons = get_termination_reasons(env, env_id=0)
                         reasons_text = ", ".join(reasons) if reasons else "unknown"
                         print(
-                            f"Episode {episode_count}: terminated at step {step_count} "
+                            f"Episode {episode_count}: terminated at step {curr_step} "
                             f"(reasons: {reasons_text})"
                         )
                     elif truncated:
-                        print(f"Episode {episode_count}: truncated (timeout) at step {step_count}")
+                        print(f"Episode {episode_count}: truncated (timeout) at step {curr_step}")
                     else:
-                        print(f"Episode {episode_count}: done at step {step_count}")
+                        print(f"Episode {episode_count}: done at step {curr_step}")
                     break
 
                 step_count += 1
                 obs = transition["next"]
 
-                if args.record:
-                    env.cam.render()
-
         if args.record:
-            env.cam.stop_recording(
-                save_to_filename=str(log_dir / "video.mp4"),
-                fps=env_cfg["scene"]["max_visualize_fps"],
-            )
+            env.cam.stop_recording()
             print(f"Video saved to {log_dir / 'video.mp4'}")
 
         if args.plot_enable and plot_ctx is not None:
@@ -671,7 +684,10 @@ def main():
             except Exception:
                 pass
 
-        print(f"Completed {episode_count} episodes")
+        print(json.dumps(dict(episodes=completed, seed=args.seed, distance=env.current_goal_distance_m,
+                              obstacles=env.current_static_obstacle_count,
+                              rates={k: v/completed for k,v in counts.items()} if completed else {})))
+        runner.close()
 
 
 if __name__ == "__main__":

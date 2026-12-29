@@ -8,10 +8,10 @@
 
 Required keys:
 
-- `("next", "agents", "observation", "state")`
-- `("next", "agents", "observation", "lidar")`
-- `("next", "agents", "observation", "dynamic_obstacle")`
-- `("next", "agents", "reward")`
+- `("next", "observation", "state")`
+- `("next", "observation", "lidar")`
+- `("next", "observation", "history")`
+- `("next", "reward")`
 - `("next", "done")`
 - `("next", "terminated")`
 - `("next", "truncated")`

@@ -1,7 +1,6 @@
 import argparse
 import os
 import pickle
-import shutil
 from pathlib import Path
 
 import torch
@@ -45,7 +44,7 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
     lidar_vector_dim = int(getattr(PPO, "LIDAR_VECTOR_DIM", 3200))
     if int(getattr(env, "lidar_sector_dim", -1)) != lidar_vector_dim:
         raise ValueError(
-            f"Vector-lidar network requires lidar_sector_dim={lidar_vector_dim}, "
+            f"Sector CNN requires lidar_sector_dim={lidar_vector_dim}, "
             f"got {getattr(env, 'lidar_sector_dim', None)}."
         )
     lidar_type = str(getattr(env, "lidar_cfg", {}).get("type", "")).lower()
@@ -58,14 +57,14 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
     lidar_num_rays = int(getattr(env, "lidar_num_rays", 0))
     if lidar_num_rays < min_lidar_rays:
         raise ValueError(
-            f"Lidar ray count too low for dense paper pipeline: got {lidar_num_rays}, "
+            f"Lidar ray count too low for Mid-360 pipeline: got {lidar_num_rays}, "
             f"expected >= {min_lidar_rays}."
         )
     lidar_shape = (num_envs, lidar_vector_dim)
     required_obs_shapes = {
-        ("agents", "observation", "state"): (num_envs, 20),
-        ("agents", "observation", "lidar"): lidar_shape,
-        ("agents", "observation", "dynamic_obstacle"): (num_envs, int(env.dyn_obs_max_count), 9),
+        ("observation", "state"): (num_envs, 17),
+        ("observation", "lidar"): lidar_shape,
+        ("observation", "history"): (num_envs, 5, 3218),
     }
     for key, expected_shape in required_obs_shapes.items():
         value = obs_zero.get(key)
@@ -139,27 +138,15 @@ def _run_preflight_checks(env, algo_cfg, runner_cfg, args):
         f"distance_cap_m={env.distance_cap_m}, unknown_base={env.unknown_base}, "
         f"no_hit_threshold={env.no_hit_threshold}, sample_interval={env.history_sample_interval}"
     )
-    print(
-        "[preflight] dyn_obs="
-        f"max_count={getattr(env, 'dyn_obs_max_count', 0)}, "
-        "feature_dim=9"
-    )
-    print("[preflight] vector_lidar_net=True, shared_backbone=False, action_head=beta")
+    print("[preflight] sector_cnn=True, history=5x100ms, gru=128, shared_backbone=False, action_head=beta")
     return strict_finite_monitor
 
 
 def main():
-    envkey = {
-        "waypoint_passing": "s3_env_config",
-    }
-    trainkey = {
-        "waypoint_passing": "s2_train_config",
-    }
-
     parser = argparse.ArgumentParser()
-    parser.add_argument("-e", "--exp_name", type=str, default="waypoint_passing")
+    parser.add_argument("-e", "--exp_name", type=str, default="navigation3d")
     parser.add_argument("-v", "--vis", action="store_true", default=False)
-    parser.add_argument("-B", "--num_envs", type=int, default=1024)
+    parser.add_argument("-B", "--num_envs", type=int, default=64)
     parser.add_argument("--max_iterations", type=int, default=3000)
     parser.add_argument(
         "--resume_ckpt",
@@ -167,26 +154,23 @@ def main():
         default=None,
         help="Path to checkpoint file (e.g., logs/.../model_3000.pt) to resume training from.",
     )
+    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    gs.init(logging_level="error")
+    gs.init(seed=args.seed, backend=gs.cpu if args.device == "cpu" else gs.gpu, logging_level="error")
 
     # 带时间戳的日志目录
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H:%M:%S")
-    log_dir = f"logs/{args.exp_name}_{timestamp}"
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
+    log_dir = f"{current_dir}/logs/{args.exp_name}_{timestamp}"
 
-    if os.path.exists(log_dir):
-        shutil.rmtree(log_dir)
-    os.makedirs(log_dir, exist_ok=True)
+    os.makedirs(log_dir, exist_ok=False)
+    args.log_dir = log_dir
 
     env_cfg, obs_cfg, reward_cfg, command_cfg, train_cfg = process_config(
-        args, current_dir, envkey, trainkey
+        args, current_dir
     )
-
-    if args.vis:
-        env_cfg["scene"]["show_target"] = True
-
     # 创建 HoverEnv（point_rl TensorDict-native）
     env = HoverEnv(
         num_envs=args.num_envs,
@@ -194,7 +178,7 @@ def main():
         obs_cfg=obs_cfg,
         reward_cfg=reward_cfg,
         command_cfg=command_cfg,
-        show_viewer=args.vis,
+        show_viewer=args.vis, device=args.device,
     )
 
     # 包装为 TorchRLEnvAdapter
@@ -203,11 +187,18 @@ def main():
     algo_cfg, _, runner_cfg, policy, runner = build_policy_and_runner(
         train_cfg=train_cfg,
         env_adapter=env_adapter,
-        device="cuda:0",
+        device=args.device,
         log_dir=log_dir,
         max_iterations=args.max_iterations,
     )
     strict_finite_monitor = _run_preflight_checks(env, algo_cfg, runner_cfg, args)
+
+    if algo_cfg.get("hover_init", False) and not args.resume_ckpt:
+        # A symmetric Beta distribution centers each action at 0.5.
+        assert env_cfg['action']['twr_max'] == 2.0
+        for layer in (policy.actor_head.alpha_layer, policy.actor_head.beta_layer):
+            torch.nn.init.zeros_(layer.weight)
+            torch.nn.init.constant_(layer.bias, 4.)
 
     if args.resume_ckpt:
         resume_path = Path(args.resume_ckpt)
@@ -239,7 +230,8 @@ def main():
     start_iter = runner._iter
     for _ in range(start_iter + 1, runner_cfg.max_iterations + 1):
         runner.learn()
-        env.on_iteration_end()
+        if env.on_iteration_end(runner._iter):
+            runner.reset_rollout()
 
         if runner._iter % runner_cfg.save_interval == 0:
             runner.save(f"{log_dir}/model_{runner._iter}.pt")

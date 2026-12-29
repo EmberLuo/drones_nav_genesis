@@ -1,9 +1,16 @@
 import torch
 from tensordict import TensorDict
-from genesis.utils.geom import quat_to_xyz, transform_quat_by_quat
+from genesis.utils.geom import quat_to_R, quat_to_xyz, transform_quat_by_quat
 
 
 class StepPipelineMixin:
+    def _feedback_rates(self):
+        omega = self.drone.get_ang()
+        if self.action_cfg.get("body_rate_feedback", False):
+            rotation = quat_to_R(self.drone.get_quat())
+            omega = torch.bmm(omega[:, None, :], rotation).squeeze(1)
+        return omega
+
     def _mark_nonfinite_control(self, nonfinite_mask: torch.Tensor):
         self._nonfinite_control_mask = nonfinite_mask.clone()
         num_nonfinite = int(nonfinite_mask.sum().item())
@@ -12,19 +19,20 @@ class StepPipelineMixin:
             self.nonfinite_control_total += num_nonfinite
 
     def _apply_action(self, action_td: TensorDict, frozen_mask: torch.Tensor | None = None):
-        raw_actions = action_td["agents", "action"]
+        raw_actions = action_td["action"]
+        nonfinite_mask = ~torch.isfinite(raw_actions).all(dim=1)
         raw_actions = torch.nan_to_num(raw_actions, nan=0.5, posinf=1.0, neginf=0.0)
         raw_actions = torch.clamp(raw_actions, 0.0, 1.0)
         exec_actions = raw_actions * 2.0 - 1.0
         self.actions = torch.clip(exec_actions, -self.action_cfg["clip_actions"], self.action_cfg["clip_actions"])
-        nonfinite_mask = ~torch.isfinite(self.actions).all(dim=1)
+
 
         self.throttle_cmd = torch.sqrt(self.actions[:, 0] * 0.5 + 0.5)
         self.roll_rate_cmd = self.actions[:, 1] * self.action_cfg["max_roll_rate"]
         self.pitch_rate_cmd = self.actions[:, 2] * self.action_cfg["max_pitch_rate"]
         self.yaw_rate_cmd = self.actions[:, 3] * self.action_cfg["max_yaw_rate"]
 
-        ang_vel = self.drone.get_ang()
+        ang_vel = self._feedback_rates()
         roll_pid, pitch_pid, yaw_pid = self.quad_mixer.pid_attitude_command_for_mix(
             roll_vel_r=ang_vel[:, 0],
             pitch_vel_r=ang_vel[:, 1],
@@ -73,7 +81,7 @@ class StepPipelineMixin:
             nonfinite_mask[frozen_mask] = False
 
         self._mark_nonfinite_control(nonfinite_mask)
-        self.drone.set_propellels_rpm(rpm)
+        self.drone.set_propellers_rpm(rpm)
 
     def _physics_step(self):
         if self.target is not None:
@@ -93,10 +101,9 @@ class StepPipelineMixin:
         self.base_pos[:] = self.drone.get_pos()
         self.base_quat[:] = self.drone.get_quat()
         self.base_lin_vel[:] = self.drone.get_vel()
-        self.base_ang_vel[:] = self.drone.get_ang()
+        self.base_ang_vel[:] = self._feedback_rates()
 
         self.rel_pos = self.commands - self.base_pos
-        self.next_rel_pos = self.next_commands - self.base_pos
         self.last_rel_pos = self.commands - self.last_base_pos
 
         self.base_euler = quat_to_xyz(
@@ -137,10 +144,10 @@ class StepPipelineMixin:
         truncated_mask: torch.Tensor,
     ) -> TensorDict:
         next_obs = self._build_obs_tensordict()
-        next_obs.set(("agents", "reward"), rew_buf.unsqueeze(-1))
-        next_obs.set(("done"), done_mask.unsqueeze(-1))
-        next_obs.set(("terminated"), terminated_mask.unsqueeze(-1))
-        next_obs.set(("truncated"), truncated_mask.unsqueeze(-1))
+        next_obs.set("reward", rew_buf.unsqueeze(-1))
+        next_obs.set("done", done_mask.unsqueeze(-1))
+        next_obs.set("terminated", terminated_mask.unsqueeze(-1))
+        next_obs.set("truncated", truncated_mask.unsqueeze(-1))
 
         transition = TensorDict({"next": next_obs}, batch_size=self.num_envs)
         return transition
@@ -152,6 +159,7 @@ class StepPipelineMixin:
         truncated_out = torch.zeros((self.num_envs,), device=self.device, dtype=torch.bool)
         target_reached_out = torch.zeros((self.num_envs,), device=self.device, dtype=torch.bool)
 
+        first_reasons = {}
         for _ in range(int(getattr(self, "hold_steps", 1))):
             active_mask = ~done_out
             if not active_mask.any():
@@ -179,24 +187,15 @@ class StepPipelineMixin:
                 if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):
                     self.termination_reasons["nonfinite_control"] = nonfinite_control
 
-            target_reached = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
-            target_envs_idx = self._at_target()
-            if len(target_envs_idx) > 0:
-                target_hit_mask = torch.zeros(
-                    self.num_envs, device=self.device, dtype=torch.bool
-                )
-                target_hit_mask[target_envs_idx] = True
-                target_hit_mask &= active_mask
+                self.crash_condition |= nonfinite_control
+                self.termination_reasons['crash'] |= nonfinite_control
 
-                reset_on_target = bool(self.episode_cfg.get("reset_on_target", True))
-                if reset_on_target:
-                    # Existing termination takes precedence if target and crash happen together.
-                    target_reached = target_hit_mask & (~done)
-                    done = done | target_reached
-                    terminated = terminated | target_reached
-                else:
-                    self._resample_commands(target_hit_mask.nonzero(as_tuple=False).flatten())
-
+            # A crash or timeout on this tick takes precedence over arrival.
+            target_reached = active_mask & ~done & (
+                self.rel_pos.norm(dim=1) < self.episode_cfg["at_target_threshold"]
+            )
+            done = done | target_reached
+            terminated = terminated | target_reached
             target_reached_out |= target_reached
             if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):
                 self.termination_reasons["target_reached"] = target_reached
@@ -206,13 +205,17 @@ class StepPipelineMixin:
             self.last_actions[active_mask] = self.actions[active_mask]
 
             new_done = active_mask & done
+            for key, flag in self.termination_reasons.items():
+                first_reasons[key] = first_reasons.get(key, False) | (flag & new_done)
             done_out |= new_done
             terminated_out |= active_mask & terminated
-            truncated_out |= active_mask & truncated
+            truncated_out |= active_mask & truncated & ~terminated
 
         if hasattr(self, "termination_reasons") and isinstance(self.termination_reasons, dict):
+            self.termination_reasons.update(first_reasons)
             self.termination_reasons["target_reached"] = target_reached_out
 
+        self.termination_reasons["timeout"] = truncated_out
         if done_out.any():
             self._auto_reset_done_envs(done_out, success_mask=target_reached_out)
             self._invalidate_lidar_scan_cache()

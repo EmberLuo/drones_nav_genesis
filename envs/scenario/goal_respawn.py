@@ -1,78 +1,102 @@
 import torch
 
-from envs.scenario.utils import gs_rand_float  # noqa: F401 (re-exported for backward compat)
+from envs.scenario.utils import gs_rand_float
 
 
 class GoalRespawnMixin:
-    def _sample_goal_uniform(self, n_envs: int) -> torch.Tensor:
-        """Sample goals with the legacy uniform policy from command ranges.
+    def _reset_command_targets(self, envs_idx: torch.Tensor):
+        if len(envs_idx) == 0:
+            return
 
-        This is the active production path (a3b2fd7 semantics).
-        """
+        curr_goals = self._sample_goal_uniform(len(envs_idx))
+        if "min_goal_distance_m" in self.episode_cfg:
+            minimum = max(float(self.episode_cfg["min_goal_distance_m"]),
+                          float(self.episode_cfg["at_target_threshold"]))
+            limits = curr_goals.new_tensor([
+                self.termination_cfg["max_rel_" + axis] for axis in "xyz"
+            ])
+            starts = self.base_pos[envs_idx]
+            for attempt in range(int(self.episode_cfg.get("respawn_max_attempts", 64))):
+                delta = curr_goals - starts
+                bad = (delta.norm(dim=1) < minimum) | (delta.abs() >= limits).any(dim=1)
+                idx = bad.nonzero(as_tuple=True)[0]
+                if not idx.numel():
+                    break
+                if attempt + 1 == int(self.episode_cfg.get("respawn_max_attempts", 64)):
+                    raise ValueError("Could not draw valid start-goal pairs. Check spawn and goal bounds.")
+                curr_goals[idx] = self._sample_goal_uniform(len(idx))
+        self.commands[envs_idx, :3] = curr_goals
+
+    def _get_goal_sample_ranges(self):
+        x_range_cfg = self.command_cfg.get("pos_x_range", [0.0, 0.0])
+        y_range_cfg = self.command_cfg.get("pos_y_range", [0.0, 0.0])
+        z_range_cfg = self.command_cfg.get("pos_z_range", [0.0, 0.0])
+
+        x_low = float(x_range_cfg[0])
+        x_high = float(x_range_cfg[1])
+        if hasattr(self, "_get_curriculum_goal_x_range"):
+            try:
+                x_low, x_high = self._get_curriculum_goal_x_range()
+                x_low = float(x_low)
+                x_high = float(x_high)
+            except Exception:
+                x_low = float(x_range_cfg[0])
+                x_high = float(x_range_cfg[1])
+
+        if x_low > x_high:
+            x_low, x_high = x_high, x_low
+        y_low = float(y_range_cfg[0])
+        y_high = float(y_range_cfg[1])
+        z_low = float(z_range_cfg[0])
+        z_high = float(z_range_cfg[1])
+        return (x_low, x_high), (y_low, y_high), (z_low, z_high)
+
+    def _sample_goal_uniform(self, n_envs: int) -> torch.Tensor:
+        """Sample 3D goals in the current curriculum band."""
         if n_envs <= 0:
             return torch.zeros((0, 3), device=self.device, dtype=torch.float32)
 
+        x_range, y_range, z_range = self._get_goal_sample_ranges()
         if bool(self.goal_sample_cfg.get("avoid_static_obstacles", False)):
             return self._sample_goal_avoiding_static_obstacles(
                 n_envs=n_envs,
-                x_range=self.command_cfg["pos_x_range"],
-                y_range=self.command_cfg["pos_y_range"],
-                z_range=self.command_cfg["pos_z_range"],
+                x_range=x_range,
+                y_range=y_range,
+                z_range=z_range,
             )
 
         positions = torch.zeros((n_envs, 3), device=self.device, dtype=torch.float32)
         positions[:, 0] = gs_rand_float(
-            self.command_cfg["pos_x_range"][0],
-            self.command_cfg["pos_x_range"][1],
+            x_range[0],
+            x_range[1],
             (n_envs,),
             self.device,
         )
         positions[:, 1] = gs_rand_float(
-            self.command_cfg["pos_y_range"][0],
-            self.command_cfg["pos_y_range"][1],
+            y_range[0],
+            y_range[1],
             (n_envs,),
             self.device,
         )
+        # Increase target altitude variation alongside the distance curriculum.
+        z_high = min(z_range[1], 1.2 + max(0., self.current_goal_distance_m-3.) * .15)
         positions[:, 2] = gs_rand_float(
-            self.command_cfg["pos_z_range"][0],
-            self.command_cfg["pos_z_range"][1],
+            z_range[0],
+            z_high,
             (n_envs,),
             self.device,
         )
         return positions
 
     def _goal_overlaps_active_static_obstacles(self, xy: torch.Tensor, margin: float) -> torch.Tensor:
-        """Return overlap mask for candidate XY points against active static obstacles."""
-        n = xy.shape[0]
-        overlap = torch.zeros((n,), device=self.device, dtype=torch.bool)
+        return self._goal_signed_clearance_to_static_obstacles(xy, margin) <= 0
 
-        active_idx = getattr(self, "active_static_obstacle_indices", None)
-        if active_idx is None or active_idx.numel() == 0:
-            return overlap
-
-        if not hasattr(self, "_obstacle_positions_env") or self._obstacle_positions_env.shape[0] == 0:
-            return overlap
-
-        centers = self._obstacle_positions_env[active_idx, 0, :2].to(dtype=xy.dtype)  # [M, 2]
-        kinds = self.static_obs_kind_tensor[active_idx]
-
-        cyl_mask = kinds == getattr(self, "STATIC_KIND_CYLINDER", 1)
-        if torch.any(cyl_mask):
-            cyl_centers = centers[cyl_mask]
-            cyl_r = self.static_obs_radius_tensor[active_idx[cyl_mask]].to(dtype=xy.dtype) + float(margin)
-            delta = xy.unsqueeze(1) - cyl_centers.unsqueeze(0)
-            dist_sq = delta[:, :, 0] * delta[:, :, 0] + delta[:, :, 1] * delta[:, :, 1]
-            overlap |= torch.any(dist_sq <= (cyl_r.unsqueeze(0) * cyl_r.unsqueeze(0)), dim=1)
-
-        box_mask = kinds == getattr(self, "STATIC_KIND_BOX", 0)
-        if torch.any(box_mask):
-            box_centers = centers[box_mask]
-            box_half = self.static_obs_box_half_width_tensor[active_idx[box_mask]].to(dtype=xy.dtype) + float(margin)
-            delta = torch.abs(xy.unsqueeze(1) - box_centers.unsqueeze(0))
-            inside = (delta[:, :, 0] <= box_half.unsqueeze(0)) & (delta[:, :, 1] <= box_half.unsqueeze(0))
-            overlap |= torch.any(inside, dim=1)
-
-        return overlap
+    def _goal_signed_clearance_to_static_obstacles(self, xy, margin):
+        # Endpoint strips must be free at every altitude, including under beams.
+        idx = self.active_static_obstacle_indices
+        centers = self._obstacle_positions_env[idx, 0, :2]
+        outside = (xy[:, None] - centers).abs() - self.obstacle_sizes[idx, :2]/2
+        return outside.relu().norm(dim=-1).amin(dim=1) - margin
 
     def _sample_goal_avoiding_static_obstacles(self, n_envs, x_range, y_range, z_range):
         positions = torch.zeros((n_envs, 3), device=self.device, dtype=torch.float32)
@@ -104,32 +128,40 @@ class GoalRespawnMixin:
         # Robust fallback if dense maps make pure rejection difficult.
         remaining = (~valid).nonzero(as_tuple=False).flatten()
         if remaining.numel() > 0:
+            fallback_x_steps = max(9, int(self.goal_sample_cfg.get("fallback_grid_x_steps", 13)))
+            fallback_y_steps = max(9, int(self.goal_sample_cfg.get("fallback_grid_y_steps", 17)))
+            x_candidates = torch.linspace(
+                float(x_range[1]), float(x_range[0]), steps=fallback_x_steps, device=self.device
+            )
             y_candidates = torch.linspace(
-                float(y_range[0]), float(y_range[1]), steps=9, device=self.device
+                float(y_range[0]), float(y_range[1]), steps=fallback_y_steps, device=self.device
             )
-            x_candidates = torch.tensor(
-                [float(x_range[1]), float(x_range[1]) - 0.4, float(x_range[1]) - 0.8],
-                device=self.device,
-                dtype=torch.float32,
-            )
+            cand_xy = torch.cartesian_prod(x_candidates, y_candidates).to(dtype=torch.float32)
+            overlap = self._goal_overlaps_active_static_obstacles(cand_xy, margin=margin)
+            clearance = self._goal_signed_clearance_to_static_obstacles(cand_xy, margin=margin)
+            x_pref = (cand_xy[:, 0] - float(x_range[0])) / max(1e-6, float(x_range[1]) - float(x_range[0]))
+            y_center = 0.5 * (float(y_range[0]) + float(y_range[1]))
+            y_penalty = torch.abs(cand_xy[:, 1] - y_center) / max(1e-6, float(y_range[1]) - float(y_range[0]))
+            score = clearance + 0.2 * x_pref - 0.05 * y_penalty
+
+            valid_ids = (~overlap).nonzero(as_tuple=False).flatten()
+            if valid_ids.numel() > 0:
+                ranked_ids = valid_ids[torch.argsort(score[valid_ids], descending=True)]
+            else:
+                ranked_ids = torch.argsort(score, descending=True)
+
             z_mid = 0.5 * (float(z_range[0]) + float(z_range[1]))
+            num_ranked = int(ranked_ids.numel())
 
-            for idx in remaining.tolist():
-                assigned = False
-                for xc in x_candidates.tolist():
-                    for yc in y_candidates.tolist():
-                        test_xy = torch.tensor([[xc, yc]], device=self.device, dtype=torch.float32)
-                        if not bool(self._goal_overlaps_active_static_obstacles(test_xy, margin=margin)[0].item()):
-                            positions[idx] = torch.tensor([xc, yc, z_mid], device=self.device, dtype=torch.float32)
-                            assigned = True
-                            break
-                    if assigned:
-                        break
-
-                if not assigned:
+            for offset, idx in enumerate(remaining.tolist()):
+                if num_ranked > 0:
+                    sel = int(ranked_ids[offset % num_ranked].item())
+                    positions[idx, 0] = float(cand_xy[sel, 0].item())
+                    positions[idx, 1] = float(cand_xy[sel, 1].item())
+                else:
                     positions[idx, 0] = float(x_range[1])
-                    positions[idx, 1] = 0.0
-                    positions[idx, 2] = z_mid
+                    positions[idx, 1] = 0.5 * (float(y_range[0]) + float(y_range[1]))
+                positions[idx, 2] = z_mid
 
         return positions
 
@@ -283,16 +315,6 @@ class GoalRespawnMixin:
 
         return positions
 
-    def _resample_commands(self, envs_idx):
-        if len(envs_idx) == 0:
-            return
-
-        self.commands[envs_idx] = self.next_commands[envs_idx]
-        next_pos = self._sample_goal_uniform(len(envs_idx))
-        self.next_commands[envs_idx, 0] = next_pos[:, 0]
-        self.next_commands[envs_idx, 1] = next_pos[:, 1]
-        self.next_commands[envs_idx, 2] = next_pos[:, 2]
-
     def _sample_goal_avoiding_obstacles(self, n_envs, x_range, y_range, z_range):
         # Obstacle-aware goal sampling is intentionally kept for future use.
         # Current production behavior uses `_sample_goal_uniform`.
@@ -336,10 +358,3 @@ class GoalRespawnMixin:
                 break
 
         return positions
-
-    def _at_target(self):
-        return (
-            (torch.norm(self.rel_pos, dim=1) < self.episode_cfg["at_target_threshold"])
-            .nonzero(as_tuple=False)
-            .flatten()
-        )

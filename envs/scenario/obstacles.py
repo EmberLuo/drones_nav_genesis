@@ -1,11 +1,12 @@
 import math
+from . import navigation_map as space
 from collections import deque
 
 import numpy as np
 import torch
 import genesis as gs
 
-from envs.scenario.utils import gs_rand_float, env_ids_include_zero
+from envs.scenario.utils import gs_rand_float
 
 
 class ObstacleMixin:
@@ -15,24 +16,9 @@ class ObstacleMixin:
     def _setup_shared_map_strategy(self):
         self.enable_shared_map = bool(self.static_obs_cfg.get("enable_shared_map", True))
         self.resample_shared_map_on_reset = bool(self.static_obs_cfg.get("resample_shared_map_on_reset", True))
-        self._shared_obstacle_positions = None
-        self._shared_obstacle_active_indices = None
 
-        shape_cfg = dict(self.static_obs_cfg.get("shape_mix", {}))
-        self.static_shape_mix_enabled = bool(shape_cfg.get("enabled", False))
-        self.static_cylinder_ratio = float(shape_cfg.get("cylinder_ratio", 0.5))
-        self.static_cylinder_ratio = min(1.0, max(0.0, self.static_cylinder_ratio))
-
-        radius_range = shape_cfg.get("radius_range", [0.5, 1.2])
-        self.static_cylinder_radius_min = float(radius_range[0])
-        self.static_cylinder_radius_max = float(radius_range[1])
-
-        box_range = shape_cfg.get("box_width_range", [0.5, 1.2])
-        self.static_box_width_min = float(box_range[0])
-        self.static_box_width_max = float(box_range[1])
-
-        default_height = float(self.obstacle_size_max[2]) if hasattr(self, "obstacle_size_max") else 2.0
-        self.static_shape_height = float(shape_cfg.get("height", default_height))
+        if not self.enable_shared_map or self.resample_shared_map_on_reset:
+            raise ValueError('3D navigation requires one shared map per rollout')
 
         self.static_inter_obstacle_margin = float(self.static_obs_cfg.get("inter_obstacle_margin", 0.05))
 
@@ -41,23 +27,37 @@ class ObstacleMixin:
 
         curriculum_cfg = dict(self.static_obs_cfg.get("curriculum", {}))
         self.static_curriculum_enabled = bool(curriculum_cfg.get("enabled", False))
+        self.static_curriculum_mode = str(curriculum_cfg.get("mode", "density_only")).lower()
+        self.curriculum_reset_success_on_promote = bool(
+            curriculum_cfg.get("reset_success_on_promote", False)
+        )
+
+        respawn_x_range = self.episode_cfg.get("respawn_pos_x_range", None)
+        if isinstance(respawn_x_range, (list, tuple)) and len(respawn_x_range) >= 1:
+            default_goal_anchor_x = float(respawn_x_range[0])
+        else:
+            default_goal_anchor_x = float(self.base_init_pos[0].item())
+        self.goal_anchor_x = float(curriculum_cfg.get("goal_anchor_x", default_goal_anchor_x))
+        self.goal_band_width_m = max(0.1, float(curriculum_cfg.get("goal_band_width_m", 1.5)))
 
         if self.static_curriculum_enabled:
-            raw_stages = curriculum_cfg.get("stages", [self.num_static_obstacles])
-            parsed = []
-            for val in raw_stages:
+            raw_density_stages = curriculum_cfg.get(
+                "density_stages",
+                curriculum_cfg.get("stages", [self.num_static_obstacles]),
+            )
+            parsed_density = []
+            for val in raw_density_stages:
                 try:
                     iv = int(val)
                 except Exception:
                     continue
                 if iv > 0:
-                    parsed.append(iv)
-            if not parsed:
-                parsed = [self.num_static_obstacles]
-            self.static_curriculum_stages = sorted(parsed)
+                    parsed_density.append(iv)
+            if not parsed_density:
+                parsed_density = [self.num_static_obstacles]
+            self.static_curriculum_stages = sorted(set(parsed_density))
             self.static_curriculum_stage_idx = 0
             self.num_static_obstacles = int(max(self.static_curriculum_stages))
-            self.current_static_obstacle_count = int(self.static_curriculum_stages[0])
             self.curriculum_success_window_episodes = int(
                 curriculum_cfg.get("success_window_episodes", 200)
             )
@@ -67,6 +67,34 @@ class ObstacleMixin:
             self._curriculum_success_history = deque(
                 maxlen=max(1, self.curriculum_success_window_episodes)
             )
+
+            self.goal_distance_stage_idx = 0
+            if self.static_curriculum_mode == "goal_distance_then_density":
+                raw_goal_distance_stages = curriculum_cfg.get(
+                    "goal_distance_stages_m",
+                    [40.0],
+                )
+                parsed_goal_distance = []
+                for val in raw_goal_distance_stages:
+                    try:
+                        fv = float(val)
+                    except Exception:
+                        continue
+                    if fv > 0.0:
+                        parsed_goal_distance.append(fv)
+                if not parsed_goal_distance:
+                    parsed_goal_distance = [40.0]
+
+                self.goal_distance_stages_m = sorted(set(parsed_goal_distance))
+                self.current_goal_distance_m = float(self.goal_distance_stages_m[0])
+                # Stage A keeps density fixed to the first density stage.
+                self.current_static_obstacle_count = int(self.static_curriculum_stages[0])
+            else:
+                cmd_x_range = self.command_cfg.get("pos_x_range", [self.goal_anchor_x, self.goal_anchor_x])
+                default_goal_distance = max(0.0, float(cmd_x_range[1]) - float(self.goal_anchor_x))
+                self.goal_distance_stages_m = [float(default_goal_distance)]
+                self.current_goal_distance_m = float(default_goal_distance)
+                self.current_static_obstacle_count = int(self.static_curriculum_stages[0])
         else:
             self.static_curriculum_stages = [int(self.num_static_obstacles)]
             self.static_curriculum_stage_idx = 0
@@ -74,9 +102,12 @@ class ObstacleMixin:
             self.curriculum_success_window_episodes = 0
             self.curriculum_promote_threshold = 1.0
             self._curriculum_success_history = deque(maxlen=1)
+            self.goal_distance_stages_m = [40.0]
+            self.goal_distance_stage_idx = 0
+            self.current_goal_distance_m = float(self.goal_distance_stages_m[0])
+            self.static_curriculum_mode = "disabled"
+            self.curriculum_reset_success_on_promote = False
 
-        self.current_static_cylinder_count = 0
-        self.current_static_box_count = 0
         self.active_static_obstacle_indices = torch.zeros(
             (0,), device=self.device, dtype=torch.long
         )
@@ -100,10 +131,47 @@ class ObstacleMixin:
             return 0.0
         return float(sum(self._curriculum_success_history) / len(self._curriculum_success_history))
 
+    def _get_curriculum_phase(self) -> str:
+        if not self.static_curriculum_enabled:
+            return "disabled"
+        if self.static_curriculum_mode == "goal_distance_then_density":
+            if self.goal_distance_stage_idx < len(self.goal_distance_stages_m) - 1:
+                return "goal_distance"
+        return "density"
+
+    def _get_curriculum_goal_distance_m(self) -> float:
+        return float(getattr(self, "current_goal_distance_m", 0.0))
+
+    def _get_curriculum_goal_x_range(self):
+        default_x_range = self.command_cfg.get("pos_x_range", [self.goal_anchor_x, self.goal_anchor_x])
+        default_x_low = float(default_x_range[0])
+        default_x_high = float(default_x_range[1])
+        if (
+            (not self.static_curriculum_enabled)
+            or self.static_curriculum_mode != "goal_distance_then_density"
+        ):
+            return default_x_low, default_x_high
+
+        x_min_bound = float(self.obstacle_x_range[0])
+        x_max_bound = float(self.obstacle_x_range[1])
+        world_boundary_cfg = dict(self.termination_cfg.get("world_boundary", {}))
+        if bool(world_boundary_cfg.get("enable", False)):
+            x_min_bound = max(x_min_bound, float(world_boundary_cfg.get("x_min", x_min_bound)))
+            x_max_bound = min(x_max_bound, float(world_boundary_cfg.get("x_max", x_max_bound)))
+            if x_max_bound < x_min_bound:
+                x_min_bound = float(self.obstacle_x_range[0])
+                x_max_bound = float(self.obstacle_x_range[1])
+
+        x_hi = float(self.goal_anchor_x + self.current_goal_distance_m)
+        x_hi = max(x_min_bound, min(x_hi, x_max_bound))
+        band = max(0.1, float(self.goal_band_width_m))
+        x_lo = max(x_min_bound, x_hi - band)
+        if x_lo > x_hi:
+            x_lo = x_hi
+        return x_lo, x_hi
+
     def _maybe_promote_curriculum_stage(self) -> bool:
         if not self.static_curriculum_enabled:
-            return False
-        if self.static_curriculum_stage_idx >= len(self.static_curriculum_stages) - 1:
             return False
         if len(self._curriculum_success_history) < self.curriculum_success_window_episodes:
             return False
@@ -112,61 +180,50 @@ class ObstacleMixin:
         if success_rate < self.curriculum_promote_threshold:
             return False
 
-        self.static_curriculum_stage_idx += 1
-        self.current_static_obstacle_count = int(
-            self.static_curriculum_stages[self.static_curriculum_stage_idx]
-        )
-        self._shared_obstacle_positions = None
-        self._shared_obstacle_active_indices = None
+        promoted = False
+        if self.static_curriculum_mode == "goal_distance_then_density":
+            if self.goal_distance_stage_idx < len(self.goal_distance_stages_m) - 1:
+                self.goal_distance_stage_idx += 1
+                self.current_goal_distance_m = float(
+                    self.goal_distance_stages_m[self.goal_distance_stage_idx]
+                )
+                promoted = True
+            elif self.static_curriculum_stage_idx < len(self.static_curriculum_stages) - 1:
+                self.static_curriculum_stage_idx += 1
+                self.current_static_obstacle_count = int(
+                    self.static_curriculum_stages[self.static_curriculum_stage_idx]
+                )
+                promoted = True
+        else:
+            if self.static_curriculum_stage_idx < len(self.static_curriculum_stages) - 1:
+                self.static_curriculum_stage_idx += 1
+                self.current_static_obstacle_count = int(
+                    self.static_curriculum_stages[self.static_curriculum_stage_idx]
+                )
+                promoted = True
+
+        if not promoted:
+            return False
+
+        if self.curriculum_reset_success_on_promote:
+            self._curriculum_success_history.clear()
+
         print(
             "[curriculum] promoted to stage "
             f"{self.static_curriculum_stage_idx + 1}/{len(self.static_curriculum_stages)} "
-            f"(active_obstacles={self.current_static_obstacle_count}, success_rate={success_rate:.3f})"
+            f"(phase={self._get_curriculum_phase()}, "
+            f"goal_distance_m={self._get_curriculum_goal_distance_m():.2f}, "
+            f"active_obstacles={self.current_static_obstacle_count}, "
+            f"success_rate={success_rate:.3f})"
         )
         return True
 
     def _update_active_static_indices(self):
-        if (not self.enable_static_obstacles) or self.num_static_obstacles <= 0:
-            self.active_static_obstacle_indices = torch.zeros(
-                (0,), device=self.device, dtype=torch.long
-            )
-            self.current_static_obstacle_count = 0
-            self.current_static_cylinder_count = 0
-            self.current_static_box_count = 0
-            return
-
-        requested = int(self.current_static_obstacle_count)
-        requested = max(0, min(requested, int(self.num_static_obstacles)))
-
-        if (not self.static_shape_mix_enabled) or requested == 0:
-            active = torch.arange(requested, device=self.device, dtype=torch.long)
-            self.current_static_obstacle_count = int(active.numel())
-            self.current_static_cylinder_count = 0
-            self.current_static_box_count = int(active.numel())
-            self.active_static_obstacle_indices = active
-            return
-
-        total_cyl = int(getattr(self, "static_num_cylinders_total", 0))
-        total_box = int(self.num_static_obstacles) - total_cyl
-
-        desired_cyl = int(round(requested * self.static_cylinder_ratio))
-        desired_cyl = max(0, min(desired_cyl, total_cyl))
-        desired_box = requested - desired_cyl
-        if desired_box > total_box:
-            overflow = desired_box - total_box
-            desired_box = total_box
-            desired_cyl = min(total_cyl, desired_cyl + overflow)
-
-        cyl_idx = torch.arange(desired_cyl, device=self.device, dtype=torch.long)
-        box_idx = torch.arange(
-            total_cyl, total_cyl + desired_box, device=self.device, dtype=torch.long
-        )
-        active = torch.cat([cyl_idx, box_idx], dim=0)
-
-        self.current_static_obstacle_count = int(active.numel())
-        self.current_static_cylinder_count = int(desired_cyl)
-        self.current_static_box_count = int(desired_box)
-        self.active_static_obstacle_indices = active
+        n = self.current_static_obstacle_count
+        self.gate_count = space.gate_count(self.static_obs_cfg, n)
+        indices = list(range(n-self.gate_count))
+        indices.extend(range(self.num_static_obstacles, self.num_static_obstacles+self.gate_count))
+        self.active_static_obstacle_indices = torch.tensor(indices, device=self.device, dtype=torch.long)
 
     def _compute_box_local_vertices(self, width: float, depth: float, height: float) -> np.ndarray:
         hw, hd, hh = width / 2, depth / 2, height / 2
@@ -399,285 +456,38 @@ class ObstacleMixin:
 
         return min_distances < float(threshold)
 
-    def _check_static_obs_collision(self) -> torch.Tensor:
-        if (not self.enable_static_obstacles) or len(self.static_obs_entities) == 0:
-            return torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+    def _static_distances(self):
+        idx = self.active_static_obstacle_indices
+        delta = self.base_pos[:, None] - self._obstacle_positions_env[idx].transpose(0, 1)
+        return space.distances(delta, self.obstacle_sizes[idx], self.static_obs_kind_tensor[idx])
 
-        active_idx = getattr(self, "active_static_obstacle_indices", None)
-        if active_idx is None or active_idx.numel() == 0:
-            return torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
-
-        drone_xy = self.base_pos[:, :2].to(dtype=torch.float32)
-        collision = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
-        drone_radius = float(self.static_collision_drone_radius)
-
-        active_positions = self._obstacle_positions_env[active_idx, :, :2].permute(1, 0, 2)
-        active_kinds = self.static_obs_kind_tensor[active_idx]
-
-        cyl_mask = active_kinds == self.STATIC_KIND_CYLINDER
-        if torch.any(cyl_mask):
-            cyl_pos = active_positions[:, cyl_mask, :]
-            cyl_r = self.static_obs_radius_tensor[active_idx[cyl_mask]] + drone_radius
-            delta = drone_xy.unsqueeze(1) - cyl_pos
-            dist_sq = (delta[:, :, 0] ** 2) + (delta[:, :, 1] ** 2)
-            collision |= torch.any(dist_sq <= (cyl_r.unsqueeze(0) ** 2), dim=1)
-
-        box_mask = active_kinds == self.STATIC_KIND_BOX
-        if torch.any(box_mask):
-            box_pos = active_positions[:, box_mask, :]
-            box_half = (
-                self.static_obs_box_half_width_tensor[active_idx[box_mask]] + drone_radius
-            )
-            delta = torch.abs(drone_xy.unsqueeze(1) - box_pos)
-            inside = (delta[:, :, 0] <= box_half.unsqueeze(0)) & (
-                delta[:, :, 1] <= box_half.unsqueeze(0)
-            )
-            collision |= torch.any(inside, dim=1)
-
-        return collision
+    def _check_static_obs_collision(self):
+        return (self._static_distances() <= self.static_collision_drone_radius).any(dim=1)
 
     def _add_static_obstacles(self):
-        self.static_obs_entities = []
-        self.obstacle_sizes = torch.zeros((0, 3), device=self.device, dtype=gs.tc_float)
-        self._obstacle_positions_env = torch.zeros(
-            (0, self.num_envs, 3), device=self.device, dtype=gs.tc_float
-        )
-
-        self.static_obs_kind_tensor = torch.zeros((0,), device=self.device, dtype=torch.long)
-        self.static_obs_radius_tensor = torch.zeros((0,), device=self.device, dtype=gs.tc_float)
-        self.static_obs_box_half_width_tensor = torch.zeros((0,), device=self.device, dtype=gs.tc_float)
-        self.static_obs_height_tensor = torch.zeros((0,), device=self.device, dtype=gs.tc_float)
-        self.static_obs_footprint_radius = torch.zeros((0,), device=self.device, dtype=gs.tc_float)
-
-        if not self.enable_static_obstacles or self.num_static_obstacles <= 0:
-            self.static_num_cylinders_total = 0
-            self._update_active_static_indices()
-            return
-
-        colors = ((0.55, 0.55, 0.55), (0.62, 0.62, 0.62), (0.68, 0.68, 0.68), (0.74, 0.74, 0.74))
-
-        sizes = []
-        kinds = []
-        radii = []
-        box_half = []
-        heights = []
-        footprints = []
-
-        n_total = int(self.num_static_obstacles)
-        n_cyl = int(round(n_total * self.static_cylinder_ratio)) if self.static_shape_mix_enabled else 0
-        n_cyl = max(0, min(n_cyl, n_total))
-        self.static_num_cylinders_total = n_cyl
-
-        for obstacle_idx in range(n_total):
-            is_cylinder = self.static_shape_mix_enabled and (obstacle_idx < n_cyl)
-            h = float(self.static_shape_height) if self.static_shape_mix_enabled else float(
-                np.random.uniform(self.obstacle_size_min[2], self.obstacle_size_max[2])
-            )
-
-            if is_cylinder:
-                radius = float(
-                    np.random.uniform(
-                        self.static_cylinder_radius_min, self.static_cylinder_radius_max
-                    )
-                )
-                width = radius * 2.0
-                size = np.array([width, width, h], dtype=np.float32)
-                entity = self.scene.add_entity(
-                    morph=gs.morphs.Cylinder(
-                        radius=radius,
-                        height=h,
-                        pos=(0.0, 0.0, h * 0.5),
-                        fixed=True,
-                        collision=True,
-                    ),
-                    surface=gs.surfaces.Rough(
-                        diffuse_texture=gs.textures.ColorTexture(
-                            color=colors[obstacle_idx % len(colors)]
-                        ),
-                    ),
-                )
-                kinds.append(self.STATIC_KIND_CYLINDER)
-                radii.append(radius)
-                box_half.append(0.0)
-                heights.append(h)
-                footprints.append(radius)
+        kinds, sizes = space.geometry(np.random, self.env_cfg)
+        self.static_obs_kind_tensor = torch.as_tensor(kinds, device=self.device)
+        self.obstacle_sizes = torch.as_tensor(sizes, device=self.device)
+        self.static_obs_radius_tensor = self.obstacle_sizes[:, 0] / 2
+        self.static_obs_box_half_width_tensor = self.static_obs_radius_tensor
+        self.static_obs_height_tensor = self.obstacle_sizes[:, 2]
+        self._obstacle_positions_env = self.obstacle_sizes.new_zeros((len(kinds), self.num_envs, 3))
+        colors = [(0.44, .54, .70), (.16, .64, .64), (.9, .5, .18), (.68, .42, .8)]
+        for kind, size in zip(kinds, sizes):
+            width, depth, height = map(float, size)
+            radius = width / 2
+            if kind == space.BOX:
+                morph = gs.morphs.Box(size=(width, depth, height), fixed=True)
+            elif kind == space.SPHERE:
+                morph = gs.morphs.Sphere(radius=radius, fixed=True)
+            elif kind == space.CYLINDER:
+                morph = gs.morphs.Cylinder(radius=radius, height=height, fixed=True)
             else:
-                if self.static_shape_mix_enabled:
-                    width = float(
-                        np.random.uniform(
-                            self.static_box_width_min,
-                            self.static_box_width_max,
-                        )
-                    )
-                    size = np.array([width, width, h], dtype=np.float32)
-                else:
-                    size = np.random.uniform(self.obstacle_size_min, self.obstacle_size_max).astype(np.float32)
-                    width = float(max(size[0], size[1]))
-
-                entity = self.scene.add_entity(
-                    morph=gs.morphs.Box(
-                        size=tuple(size.tolist()),
-                        pos=(0.0, 0.0, float(size[2] * 0.5)),
-                        fixed=True,
-                        collision=True,
-                    ),
-                    surface=gs.surfaces.Rough(
-                        diffuse_texture=gs.textures.ColorTexture(
-                            color=colors[obstacle_idx % len(colors)]
-                        ),
-                    ),
-                )
-                kinds.append(self.STATIC_KIND_BOX)
-                radii.append(0.0)
-                box_half.append(width * 0.5)
-                heights.append(float(size[2]))
-                footprints.append(math.sqrt(2.0) * width * 0.5)
-
-            sizes.append(size)
-            self.static_obs_entities.append(entity)
-
-        self.obstacle_sizes = torch.tensor(np.asarray(sizes), device=self.device, dtype=gs.tc_float)
-        self._obstacle_positions_env = torch.zeros(
-            (self.num_static_obstacles, self.num_envs, 3),
-            device=self.device,
-            dtype=gs.tc_float,
-        )
-
-        self.static_obs_kind_tensor = torch.tensor(kinds, device=self.device, dtype=torch.long)
-        self.static_obs_radius_tensor = torch.tensor(radii, device=self.device, dtype=gs.tc_float)
-        self.static_obs_box_half_width_tensor = torch.tensor(box_half, device=self.device, dtype=gs.tc_float)
-        self.static_obs_height_tensor = torch.tensor(heights, device=self.device, dtype=gs.tc_float)
-        self.static_obs_footprint_radius = torch.tensor(footprints, device=self.device, dtype=gs.tc_float)
-
+                morph = gs.morphs.Mesh(file='assets/unit_cone.obj', fixed=True,
+                                       scale=(radius, radius, height))
+            surface = gs.surfaces.Rough(diffuse_texture=gs.textures.ColorTexture(color=colors[kind]))
+            self.static_obs_entities.append(self.scene.add_entity(morph=morph, surface=surface))
         self._update_active_static_indices()
-
-    def _sample_static_map_xy(self, active_indices: torch.Tensor) -> torch.Tensor:
-        n = int(active_indices.numel())
-        if n <= 0:
-            return torch.zeros((0, 2), device=self.device, dtype=gs.tc_float)
-
-        x_low = float(self.obstacle_x_range[0])
-        x_high = float(self.obstacle_x_range[1])
-        y_low = float(self.obstacle_y_range[0])
-        y_high = float(self.obstacle_y_range[1])
-
-        footprints = self.static_obs_footprint_radius[active_indices]
-        keepout_base = float(self.obstacle_clear_radius + self.obstacle_clear_margin)
-        inter_margin = float(self.static_inter_obstacle_margin)
-        start_xy = self.base_init_pos[:2].to(dtype=torch.float32)
-        goal_keepout_margin = float(self.goal_sample_cfg.get("safety_margin", 0.3))
-        reserve_goal_region = bool(self.goal_sample_cfg.get("avoid_static_obstacles", False))
-        gx_lo = float(self.command_cfg["pos_x_range"][0]) - goal_keepout_margin
-        gx_hi = float(self.command_cfg["pos_x_range"][1]) + goal_keepout_margin
-        gy_lo = float(self.command_cfg["pos_y_range"][0]) - goal_keepout_margin
-        gy_hi = float(self.command_cfg["pos_y_range"][1]) + goal_keepout_margin
-        gx_mid = 0.5 * (gx_lo + gx_hi)
-        gy_mid = 0.5 * (gy_lo + gy_hi)
-        gx_half = 0.5 * (gx_hi - gx_lo)
-        gy_half = 0.5 * (gy_hi - gy_lo)
-
-        per_obs_attempts = max(32, int(self.static_obs_cfg.get("spawn_max_attempts", 64)))
-        map_attempts = max(1, int(self.static_obs_cfg.get("map_spawn_max_attempts", 300)))
-
-        def _sample_scalar(lo: float, hi: float) -> float:
-            return float(torch.rand(1, device=self.device).item() * (hi - lo) + lo)
-
-        for _ in range(map_attempts):
-            xy = torch.zeros((n, 2), device=self.device, dtype=gs.tc_float)
-            placed = True
-
-            for i in range(n):
-                fp = float(footprints[i].item())
-                xi_min = x_low + fp
-                xi_max = x_high - fp
-                yi_min = y_low + fp
-                yi_max = y_high - fp
-                if xi_min >= xi_max or yi_min >= yi_max:
-                    placed = False
-                    break
-
-                accepted = False
-                for _ in range(per_obs_attempts):
-                    px = _sample_scalar(xi_min, xi_max)
-                    py = _sample_scalar(yi_min, yi_max)
-
-                    dx0 = px - float(start_xy[0].item())
-                    dy0 = py - float(start_xy[1].item())
-                    min_start = keepout_base + fp
-                    if (dx0 * dx0 + dy0 * dy0) < (min_start * min_start):
-                        continue
-
-                    if reserve_goal_region:
-                        # Keep the goal strip clear from static obstacles.
-                        if abs(px - gx_mid) <= (gx_half + fp) and abs(py - gy_mid) <= (gy_half + fp):
-                            continue
-
-                    if i > 0:
-                        dxy = xy[:i] - torch.tensor([px, py], device=self.device, dtype=gs.tc_float)
-                        dist_sq = dxy[:, 0] * dxy[:, 0] + dxy[:, 1] * dxy[:, 1]
-                        min_sep = footprints[:i] + fp + inter_margin
-                        if bool(torch.any(dist_sq < (min_sep * min_sep))):
-                            continue
-
-                    xy[i, 0] = px
-                    xy[i, 1] = py
-                    accepted = True
-                    break
-
-                if not accepted:
-                    placed = False
-                    break
-
-            if placed:
-                return xy
-
-        # Best-effort fallback to avoid deadlock.
-        xy = torch.zeros((n, 2), device=self.device, dtype=gs.tc_float)
-        cand_num = 128
-        for i in range(n):
-            fp = float(footprints[i].item())
-            xi_min = x_low + fp
-            xi_max = x_high - fp
-            yi_min = y_low + fp
-            yi_max = y_high - fp
-            cx = torch.rand(cand_num, device=self.device) * (xi_max - xi_min) + xi_min
-            cy = torch.rand(cand_num, device=self.device) * (yi_max - yi_min) + yi_min
-            cand = torch.stack([cx, cy], dim=1)
-
-            dx0 = cand[:, 0] - start_xy[0]
-            dy0 = cand[:, 1] - start_xy[1]
-            start_score = dx0 * dx0 + dy0 * dy0
-            min_start_sq = (keepout_base + fp) ** 2
-            score = torch.where(start_score >= min_start_sq, start_score, torch.full_like(start_score, -1e9))
-
-            if reserve_goal_region:
-                in_goal = (torch.abs(cand[:, 0] - gx_mid) <= (gx_half + fp)) & (
-                    torch.abs(cand[:, 1] - gy_mid) <= (gy_half + fp)
-                )
-                score = torch.where(in_goal, torch.full_like(score, -1e9), score)
-
-            if i > 0:
-                dxy = cand.unsqueeze(1) - xy[:i].unsqueeze(0)
-                dist_sq = dxy[:, :, 0] * dxy[:, :, 0] + dxy[:, :, 1] * dxy[:, :, 1]
-                min_sep = footprints[:i] + fp + inter_margin
-                clearance = dist_sq - (min_sep.unsqueeze(0) ** 2)
-                score += clearance.min(dim=1).values
-
-            best = int(torch.argmax(score).item())
-            xy[i] = cand[best]
-
-        return xy
-
-    def _compose_static_positions(self, active_indices: torch.Tensor, active_xy: torch.Tensor) -> torch.Tensor:
-        pos_all = self.static_parking_pos.view(1, 3).repeat(self.num_static_obstacles, 1)
-        if active_indices.numel() == 0:
-            return pos_all
-
-        heights = self.static_obs_height_tensor[active_indices]
-        pos_all[active_indices, 0] = active_xy[:, 0]
-        pos_all[active_indices, 1] = active_xy[:, 1]
-        pos_all[active_indices, 2] = heights * 0.5
-        return pos_all
 
     def _apply_static_positions(self, pos_all: torch.Tensor, env_ids: torch.Tensor):
         for obstacle_idx, obstacle in enumerate(self.static_obs_entities):
@@ -686,45 +496,11 @@ class ObstacleMixin:
             self._obstacle_positions_env[obstacle_idx, env_ids, :] = pos
 
     def _reset_static_obstacles(self, envs_idx):
-        if len(self.static_obs_entities) == 0 or len(envs_idx) == 0:
-            return
-
-        env_ids = (
-            envs_idx
-            if isinstance(envs_idx, torch.Tensor)
-            else torch.tensor(envs_idx, device=self.device, dtype=gs.tc_int)
-        )
-
         self._update_active_static_indices()
-
-        if self.enable_shared_map and len(env_ids) > 0:
-            should_resample_shared = self._shared_obstacle_positions is None
-            if self.resample_shared_map_on_reset and env_ids_include_zero(env_ids):
-                should_resample_shared = True
-
-            if should_resample_shared:
-                active_idx = self.active_static_obstacle_indices
-                active_xy = self._sample_static_map_xy(active_idx)
-                pos_all = self._compose_static_positions(active_idx, active_xy)
-                self._shared_obstacle_positions = pos_all
-                self._shared_obstacle_active_indices = active_idx.clone()
-
-                print(
-                    "[static_map] "
-                    f"stage={self.static_curriculum_stage_idx + 1}/{len(self.static_curriculum_stages)} "
-                    f"active={self.current_static_obstacle_count} "
-                    f"cyl={self.current_static_cylinder_count} box={self.current_static_box_count}"
-                )
-
-            if self._shared_obstacle_active_indices is not None:
-                self.active_static_obstacle_indices = self._shared_obstacle_active_indices.clone()
-            self._apply_static_positions(self._shared_obstacle_positions, env_ids)
-            return
-
-        # Non-shared map fallback: sample independently per env id.
-        for env_id in env_ids.tolist():
-            active_idx = self.active_static_obstacle_indices
-            active_xy = self._sample_static_map_xy(active_idx)
-            pos_all = self._compose_static_positions(active_idx, active_xy)
-            env_id_tensor = torch.tensor([env_id], device=self.device, dtype=gs.tc_int)
-            self._apply_static_positions(pos_all, env_id_tensor)
+        idx = self.active_static_obstacle_indices
+        points, _ = space.sample_map(np.random, self.env_cfg, self.obstacle_sizes[idx].cpu().numpy(),
+                                     self._get_curriculum_goal_x_range(), self.gate_count)
+        positions = self.static_parking_pos.repeat(len(self.static_obs_entities), 1)
+        positions[idx] = torch.as_tensor(points, device=self.device)
+        self._apply_static_positions(positions, envs_idx)
+        print(f'[static_map] distance={self.current_goal_distance_m} active={len(idx)} gates={self.gate_count}')

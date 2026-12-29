@@ -60,7 +60,8 @@ class TerminationMixin:
             y_max = float(world_boundary_cfg.get("y_max", float("inf")))
             world_x_violation = (self.base_pos[:, 0] < x_min) | (self.base_pos[:, 0] > x_max)
             world_y_violation = (self.base_pos[:, 1] < y_min) | (self.base_pos[:, 1] > y_max)
-            world_boundary_violation = world_x_violation | world_y_violation
+            above_ceiling = self.base_pos[:, 2] > world_boundary_cfg['z_max'] - self.static_collision_drone_radius
+            world_boundary_violation = world_x_violation | world_y_violation | above_ceiling
         else:
             world_boundary_violation = torch.zeros_like(pitch_over)
 
@@ -136,6 +137,6 @@ class TerminationMixin:
         # Too-high reset is terminal but excluded from crash penalty.
         self.unpenalized_termination_mask = unpenalized_termination_mask
         self.terminated = self.crash_condition | self.unpenalized_termination_mask
-        self.truncated = self.episode_length_buf >= self.max_episode_length
+        self.truncated = (self.episode_length_buf >= self.max_episode_length) & ~self.terminated
         self.done = self.terminated | self.truncated
         return self.done, self.terminated, self.truncated

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ENV_NAME="drones_nav"
+ENV_NAME="drones_nav_genesis"
 PYTHON_VERSION="3.11"
 RECREATE=false
 SKIP_CHECK=false
@@ -14,7 +14,7 @@ usage() {
 Usage: bash scripts/start_env.sh [options]
 
 Options:
-  -n, --env-name <name>   Conda environment name (default: drones_nav)
+  -n, --env-name <name>   Conda environment name (default: drones_nav_genesis)
   -p, --python <version>  Python version for conda env (default: 3.11)
       --recreate          Remove existing env with same name and recreate
       --skip-check        Skip post-install smoke checks
@@ -113,7 +113,7 @@ python -m pip --version
 
 log_stage "install dependencies"
 python -m pip install --upgrade pip setuptools wheel ninja
-python -m pip install genesis-world==0.3.13
+python -m pip install genesis-world==1.4.5
 python -m pip install "warp-lang[extras]" taichi yourdfpy pyyaml
 python -m pip install -e "${ROOT_DIR}/LidarSensor"
 
@@ -155,5 +155,5 @@ cat <<EOF
 
 Next:
   conda activate ${ENV_NAME}
-  python drones_train.py -e waypoint_passing -B 1024 --max_iterations 10
+  python drones_train.py -e navigation -B 64 --max_iterations 10
 EOF
