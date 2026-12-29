@@ -1,42 +1,70 @@
 # drones_nav_genesis
 
-每回合只有一个固定三维终点。策略根据 17 维状态和 Mid360 历史点云扇区，输出总推力和机体系角速度。地图生成时的安全通道不输入策略。当前 CNN + GRU 模型为 v5，旧 MLP 权重不能直接续训。
+在 [Genesis](https://github.com/Genesis-Embodied-AI/genesis-world) 中用 PPO 训练四旋翼无人机，根据局部 Mid360 雷达观测、机体状态和相对目标位置，在三维障碍物之间导航。每回合只有一个固定终点，策略直接输出总推力和三个机体系角速度指令。训练和评估均不使用 A*、全局地图输入或中间航点。
+
+**项目状态**　当前版本为实验性仿真代码。仓库未附预训练权重。CPU 短训练可验证训练和加载流程，尚无收敛或真实飞行性能结论。
+
+## 快速开始
+
+在 Linux 上准备 Git、Bash、Conda 和 C++ 编译器。安装脚本会创建独立环境，安装 Genesis 和本地 LidarSensor，并编译 point_rl 使用的 TensorDict 与 TorchRL 扩展。使用 GPU 时请确认驱动、PyTorch 和 CUDA 工具链兼容。
+
+~~~bash
+git clone https://github.com/EmberLuo/drones_nav_genesis.git
+cd drones_nav_genesis
+bash scripts/start_env.sh
+conda activate drones_nav_genesis
+python -m pip check
+~~~
+
+后续命令均在仓库根目录执行。已有同名环境时，安装脚本默认退出。可用 `bash scripts/start_env.sh -n drone_nav_test` 另建环境，再用 `conda activate drone_nav_test` 激活。
+
+已测试的版本组合为 Python 3.11.14、Genesis 1.4.5、PyTorch 2.10.0 和 Warp 1.11.1。安装脚本未锁定所有依赖，实际版本可能不同。
+
+### CPU 验证
+
+依次检查地图连通性、仿真与重置、历史编码与梯度，然后运行一次短训练。
+
+~~~bash
+python tests/navigation_maps.py
+PYTHONPATH=. python tests/navigation_cpu.py
+PYTHONPATH=. python tests/network_history.py
+python drones_train.py --device cpu -e smoke -B 4 --max_iterations 5 --seed 42
+python drones_eval.py --device cpu -e smoke --ckpt 5 --headless --num_episodes 2
+~~~
+
+短训练会写入 `logs/smoke_<时间戳>/`。评估时请保留同一目录下的 `cfgs.pkl` 和 `model_5.pt`。只加载可信来源的配置和权重。
+
+## 训练与评估
+
+[环境配置](config/envs/navigation.yaml) 定义地图、传感器和奖励，[训练配置](config/train/navigation.yaml) 定义 PPO 参数。用 `-B` 调整并行环境数，显存不足时先降低该值。
+
+~~~bash
+python drones_train.py --device cuda:0 -e navigation3d -B 64 --max_iterations 3000 --seed 42
+~~~
+
+将下方 `RUN` 替换为 `logs/` 下的实际目录名。评估默认选择该目录中迭代数最大的权重，并使用保存的课程难度。用 `--ckpt 100` 指定第 100 轮，用 `--final_stage` 测试最高难度。
+
+~~~bash
+RUN=navigation3d_YYYY-MM-DD_HH-MM-SS-ffffff
+python drones_eval.py -e "$RUN" --headless --seed 10042 --num_episodes 100
+python drones_eval.py -e "$RUN" --headless --seed 10042 --num_episodes 100 --final_stage
+~~~
+
+每回合重新采样障碍位置，障碍尺寸在场景创建时确定。输出 JSON 中的 `crash` 已包含 `static_collision` 等原因，请勿重复相加。有图形显示时可去掉 `--headless` 查看场景，添加 `--record` 录制视频。相机画面不参与决策。
+
+### 恢复训练
+
+以下示例从第 3000 轮继续到第 4000 轮。`--max_iterations` 表示目标总迭代数。恢复时会加载模型、优化器、迭代数、课程阶段和成功率窗口，并生成新地图。当前 CNN + GRU 策略为 v5，旧 MLP 权重不兼容。
+
+~~~bash
+python drones_train.py --device cuda:0 -B 64 --resume_ckpt "logs/$RUN/model_3000.pt" --max_iterations 4000
+~~~
 
 ## 时序策略
 
 每个决策时刻取当前扇区图与状态，另取过去 500、400、300、200、100 ms 的五组观测。每组为 17 维状态、3200 维扇区图和 1 个有效标记。各扇区图本身已融合多次扫描，相邻图有重叠。重置只清空对应实例的历史，空帧跳过 GRU 更新。每条 PPO 样本都保留完整窗口，打乱批次时仍在窗口内部按时序反向传播。每次从零隐状态重算窗口，计算与显存开销随窗口增长。
 
 Actor 和 Critic 各有独立 CNN、GRU 和融合层。同一分支各时刻共享 CNN，方位轴环形填充。历史图特征加状态投影后经 GRUCell 输出 128 维记忆，与当前图特征 128 维和状态 17 维拼为 273 维。Actor 输出四维 Beta 动作分布，Critic 输出标量价值。
-
-## 本机使用
-
-在仓库根目录运行。当前环境使用 Python 3.11.14、[Genesis 1.4.5](https://github.com/Genesis-Embodied-AI/genesis-world/releases/tag/v1.4.5)、PyTorch 2.10.0 和 Warp 1.11.1。scripts/start_env.sh 供新建环境使用。
-
-~~~bash
-conda activate drones_nav_genesis
-python -m pip check
-python tests/navigation_maps.py
-PYTHONPATH=. python tests/navigation_cpu.py
-PYTHONPATH=. python tests/network_history.py
-python drones_train.py --device cpu -B 4 --max_iterations 10
-~~~
-
-显卡空闲时可运行下列训练。-B 为并行数，按显存调节。-e 指定日志名称，默认为 navigation3d。所有运行共用 config/envs/navigation.yaml 和 config/train/navigation.yaml 的任务定义。
-
-~~~bash
-python drones_train.py --device cuda:0 -B 64 --max_iterations 3000 --seed 42
-~~~
-
-将 RUN 改成实际训练目录名。只加载自己信任的配置和权重。恢复会读取模型、优化器、迭代数、课程阶段和成功窗口，并生成新地图。max_iterations 为目标总迭代数。旧场景的权重没有按新动作标定和新观测训练，应重新训练。
-
-~~~bash
-RUN=navigation3d_YYYY-MM-DD_HH-MM-SS-ffffff
-python drones_train.py --resume_ckpt logs/$RUN/model_100.pt --max_iterations 3000
-python drones_eval.py -e "$RUN" --headless --seed 10042 --num_episodes 100
-python drones_eval.py -e "$RUN" --headless --seed 10042 --num_episodes 100 --final_stage
-~~~
-
-每回合重采样地图位置，障碍尺寸在创建场景时随机确定。默认使用断点难度，--final_stage 强制最难地图。输出 JSON 中 crash 包含 static_collision 等原因，不能相加。去掉 --headless 可显示场景，--record 启用录像。画面录制相机不参与策略决策。
 
 ## 地图和课程
 
@@ -53,3 +81,13 @@ python drones_eval.py -e "$RUN" --headless --seed 10042 --num_episodes 100 --fin
 ## 传感器扩展
 
 Mid360 每帧 20,000 条射线，历史 10 Hz、5 帧，聚合到 80 × 40 扇区。环境重置时立即产生首帧。可在 envs/scenario/observations.py 的 ObsSpec 与 _build_obs_tensordict 中接入双目或深度观测，同时更新策略编码器和 drones_train.py 中的输入检查。当前未启用相机导航。
+
+## 参与开发
+
+报告问题时请附上运行命令、随机种子、依赖版本、设备型号和报错信息。修改观测或网络时，请同步更新 [观测构建](envs/scenario/observations.py)、[PPO 编码器](point_rl/point_rl/algorithms/ppo.py) 和 [历史观测测试](tests/network_history.py)，并运行上面的 CPU 验证。
+
+## 许可与第三方代码
+
+本项目的原创代码和文档采用 [MIT 许可证](LICENSE)。第三方代码与资源保留各自的许可条款。
+
+仓库内附的 [TorchRL](point_rl/vendor/rl/LICENSE) 和 [TensorDict](point_rl/vendor/tensordict/LICENSE) 各自采用 MIT 许可证，授权范围限于对应组件。使用或再分发其他第三方代码和模型资源前，请核对各自的授权条款。

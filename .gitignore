@@ -1,57 +1,65 @@
-# Python
+# Local environments and private settings
+.venv/
+venv/
+ENV/
+.env
+.env.*
+!.env.example
+!.env.sample
+.envrc
+*.key
+*.pem
+
+# Editors and local tooling
+.vscode/
+.idea/
+.claude/settings.local.json
+*.swp
+.DS_Store
+Thumbs.db
+
+# Python caches, tests and packaging
 __pycache__/
 *.py[cod]
-*.pyd
-*.pyo
-*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.coverage
+.coverage.*
+htmlcov/
 *.egg-info/
 .eggs/
-
-# C++
 build/
+dist/
+
+# Native extensions. Keep Wavefront .obj meshes under assets/.
 *.o
 *.a
 *.so
 *.dylib
 *.dll
 
-# Virtual envs
-.venv/
-venv/
-ENV/
-.env/
-
-# IDEs/editors
-.vscode/
-.idea/
-
-# OS files
-.DS_Store
-Thumbs.db
-
-# Logs / runs / outputs
-logs/
-runs/
-outputs/
+# Training, evaluation and profiling
+/logs/
+/runs/
+/outputs/
+/checkpoints/
+/videos/
 wandb/
 lidar_benchmark_results_*/
-
-# Checkpoints / models
+eval_debug_npz/
+events.out.tfevents.*
+*.log
+cfgs.pkl
 *.pt
 *.pth
 *.ckpt
 *.onnx
 *.tflite
-
-# Media
 *.mp4
-*.gif
+!docs/**/*.mp4
 
-# Caches
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-
-# Third-party
-LidarSensor/LidarSensor/resources/
-LidarSensor/LidarSensor/example/
+# Optional local sensor resources and generated media in vendored docs
+/LidarSensor/LidarSensor/resources/
+/point_rl/vendor/rl/docs/source/_static/img/*.gif
