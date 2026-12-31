@@ -1,17 +1,9 @@
 import numpy as np
 import torch
-import genesis as gs
-from genesis.utils.geom import quat_to_R
-from envs.scenario.utils import env_ids_include_zero
+import warp as wp
 
-try:
-    import warp as wp
-    from LidarSensor.LidarSensor.lidar_sensor import LidarSensor
-    from LidarSensor.LidarSensor.sensor_config.lidar_sensor_config import LidarConfig, LidarType
-
-    LIDAR_AVAILABLE = True
-except Exception:
-    LIDAR_AVAILABLE = False
+from envs.geom import quat_to_R
+from envs.lidar import LidarConfig, LidarSensor, project_history
 
 
 class LidarMixin:
@@ -21,27 +13,23 @@ class LidarMixin:
         self._lidar_vertices_cache = None
         self._lidar_faces_cache = None
         self._lidar_vertex_tensor = None
-        self._lidar_points_cache = None
         self._lidar_distances_cache = None
         self._lidar_cache_valid = False
         self._ray_dirs_sensor_frame = None
 
     @staticmethod
-    def _quat_genesis_to_warp(genesis_quat: torch.Tensor) -> torch.Tensor:
-        if len(genesis_quat.shape) == 1:
-            return torch.stack([genesis_quat[1], genesis_quat[2], genesis_quat[3], genesis_quat[0]])
+    def _quat_wxyz_to_xyzw(quat: torch.Tensor) -> torch.Tensor:
+        if len(quat.shape) == 1:
+            return torch.stack([quat[1], quat[2], quat[3], quat[0]])
         return torch.stack(
-            [genesis_quat[:, 1], genesis_quat[:, 2], genesis_quat[:, 3], genesis_quat[:, 0]],
+            [
+                quat[:, 1],
+                quat[:, 2],
+                quat[:, 3],
+                quat[:, 0],
+            ],
             dim=1,
         )
-
-    def _ensure_lidar_available(self):
-        if not LIDAR_AVAILABLE:
-            raise RuntimeError(
-                "Lidar dependencies (warp, LidarSensor) are required for point_rl training. "
-                "Please install warp and LidarSensor package.\n"
-                "Install with: pip install warp LidarSensor"
-            )
 
     @staticmethod
     def _build_ground_mesh(half_extent):
@@ -99,120 +87,25 @@ class LidarMixin:
         )
         return vertices, faces
 
-    @staticmethod
-    def _build_cylinder_mesh(center_xyz, radius, height, segments=16):
-        cx, cy, cz = center_xyz
-        r = float(radius)
-        h = float(height)
-        hz = 0.5 * h
-        segments = max(8, int(segments))
-
-        vertices = np.zeros((2 + 2 * segments, 3), dtype=np.float32)
-        vertices[0] = np.array([cx, cy, cz - hz], dtype=np.float32)  # bottom center
-        vertices[1] = np.array([cx, cy, cz + hz], dtype=np.float32)  # top center
-
-        for i in range(segments):
-            theta = 2.0 * np.pi * i / segments
-            x = cx + r * np.cos(theta)
-            y = cy + r * np.sin(theta)
-            vertices[2 + 2 * i] = np.array([x, y, cz - hz], dtype=np.float32)      # bottom ring
-            vertices[2 + 2 * i + 1] = np.array([x, y, cz + hz], dtype=np.float32)  # top ring
-
-        faces = []
-        for i in range(segments):
-            j = (i + 1) % segments
-            b_i = 2 + 2 * i
-            t_i = b_i + 1
-            b_j = 2 + 2 * j
-            t_j = b_j + 1
-
-            # Side surface.
-            faces.append([b_i, b_j, t_j])
-            faces.append([b_i, t_j, t_i])
-            # Bottom cap.
-            faces.append([0, b_j, b_i])
-            # Top cap.
-            faces.append([1, t_i, t_j])
-
-        return vertices, np.asarray(faces, dtype=np.int32)
-
-    def _build_lidar_vertices_faces_env0(self):
-        vertices_parts = []
-        faces_parts = []
-        vertex_offset = 0
-
-        ground_vertices, ground_faces = self._build_ground_mesh(self.lidar_ground_half_extent)
-        vertices_parts.append(ground_vertices)
-        faces_parts.append(ground_faces)
-        vertex_offset += ground_vertices.shape[0]
-
-        num_obstacles = int(self.obstacle_sizes.shape[0])
-        if num_obstacles > 0:
-            obstacle_sizes = self.obstacle_sizes.detach().cpu().numpy()
-            obstacle_positions = self._obstacle_positions_env[:, 0, :].detach().cpu().numpy()
-
-            active_idx = getattr(self, "active_static_obstacle_indices", None)
-            if active_idx is None:
-                active_indices = np.arange(num_obstacles, dtype=np.int32)
-            else:
-                active_indices = active_idx.detach().cpu().numpy().astype(np.int32, copy=False)
-
-            import trimesh
-            from . import navigation_map as space
-            kinds = self.static_obs_kind_tensor.cpu().numpy()
-            for i in active_indices:
-                center, size = obstacle_positions[i], obstacle_sizes[i]
-                radius = float(size[0])/2
-                if kinds[i] == space.BOX:
-                    verts, faces = self._build_box_mesh(center, size)
-                elif kinds[i] == space.CYLINDER:
-                    verts, faces = self._build_cylinder_mesh(center, radius, size[2], segments=48)
-                else:
-                    if kinds[i] == space.SPHERE:
-                        mesh = trimesh.creation.icosphere(subdivisions=3, radius=radius)
-                    else:
-                        mesh = trimesh.creation.cone(radius=radius, height=size[2], sections=48)
-                        mesh.apply_translation([0, 0, -size[2]/2])
-                    verts = (mesh.vertices + center).astype(np.float32)
-                    faces = mesh.faces.astype(np.int32)
-                vertices_parts.append(verts)
-                faces_parts.append(faces + vertex_offset)
-                vertex_offset += len(verts)
-
-        self._lidar_static_vertex_count = vertex_offset
-
-        if getattr(self, "enable_dynamic_obstacles", False) and getattr(self, "num_dynamic_obstacles", 0) > 0:
-            for i in range(self.num_dynamic_obstacles):
-                pos = self.dyn_obs_state[i].cpu().numpy()
-                size = self.dyn_obs_sizes[i]
-                box_vertices, box_faces = self._build_box_mesh(center_xyz=pos, size_xyz=size)
-                vertices_parts.append(box_vertices)
-                faces_parts.append(box_faces + vertex_offset)
-                vertex_offset += box_vertices.shape[0]
-
-        vertices = np.concatenate(vertices_parts, axis=0).astype(np.float32, copy=False)
-        faces = np.concatenate(faces_parts, axis=0).astype(np.int32, copy=False)
-
-        self._lidar_vertices_cache = vertices
-        self._lidar_faces_cache = faces
-        return vertices, faces
-
     def _create_warp_mesh_from_vertices_faces(self, vertices, faces):
-        vertex_tensor = torch.tensor(vertices, device=self.device, requires_grad=False, dtype=torch.float32)
+        vertex_tensor = torch.tensor(
+            vertices, device=self.device, requires_grad=False, dtype=torch.float32
+        )
         self._lidar_vertex_tensor = vertex_tensor
 
         vertex_vec3_array = wp.from_torch(vertex_tensor, dtype=wp.vec3)
         face_indices = wp.from_numpy(faces.flatten(), dtype=wp.int32, device=self.wp_device)
         mesh = wp.Mesh(points=vertex_vec3_array, indices=face_indices)
-        mesh_ids = wp.array([mesh.id], dtype=wp.uint64)
-        return mesh, mesh_ids
+        return mesh, wp.array([mesh.id], dtype=wp.uint64, device=self.wp_device)
 
     def _create_lidar_env_data(self):
-        vertices, faces = self._build_lidar_vertices_faces_env0()
-        self.lidar_wp_mesh, mesh_ids = self._create_warp_mesh_from_vertices_faces(vertices, faces)
-
-        sensor_pos_tensor = self.base_init_pos.view(1, 3).repeat(self.num_envs, 1) + self.lidar_sensor_translation.view(1, 3)
-        sensor_quat_tensor = self._quat_genesis_to_warp(self.base_init_quat.view(1, 4)).repeat(self.num_envs, 1)
+        vertices, faces, mesh_ids = self.terrain.build(self)
+        sensor_pos_tensor = self.base_init_pos.view(1, 3).repeat(
+            self.num_envs, 1
+        ) + self.lidar_sensor_translation.view(1, 3)
+        sensor_quat_tensor = self._quat_wxyz_to_xyzw(self.base_init_quat.view(1, 4)).repeat(
+            self.num_envs, 1
+        )
 
         return {
             "num_envs": self.num_envs,
@@ -224,89 +117,50 @@ class LidarMixin:
         }
 
     def _setup_lidar_sensor(self):
-        self._ensure_lidar_available()
-
         try:
             wp.init()
             env_data = self._create_lidar_env_data()
 
-            sensor_type = LidarType(self.lidar_cfg["type"])
-            update_frequency_hz = float(self.lidar_cfg.get("update_frequency_hz", 10.0))
-            cfg_kwargs = dict(
-                sensor_type=sensor_type,
-                dt=self.policy_dt,
-                update_frequency=update_frequency_hz,
+            config = LidarConfig(
+                sensor_type=self.lidar_cfg["type"],
+                num_rays=self.lidar_cfg.get("num_rays", 20_000),
+                horizontal_fov_deg=float(self.lidar_cfg.get("horizontal_fov_deg", 360.0)),
+                vertical_fov_deg_min=self.lidar_vertical_fov_deg_min,
+                vertical_fov_deg_max=self.lidar_vertical_fov_deg_max,
+                update_frequency_hz=self.lidar_update_frequency_hz,
                 max_range=self.lidar_sensor_max_range_m,
-                return_pointcloud=True,
-                pointcloud_in_world_frame=True,
-                enable_sensor_noise=False,
+                no_hit_value=max(
+                    1000.0, self.no_hit_threshold, self.lidar_sensor_max_range_m + 1.0
+                ),
             )
-            sensor_cfg = LidarConfig(**cfg_kwargs)
             self.lidar_sensor = LidarSensor(
-                env=env_data,
-                env_cfg={"sensor_noise": False},
-                sensor_config=sensor_cfg,
-                num_sensors=1,
-                device=self.wp_device,
+                num_envs=self.num_envs,
+                mesh_ids=env_data["mesh_ids"],
+                sensor_pos_tensor=env_data["sensor_pos_tensor"],
+                sensor_quat_tensor=env_data["sensor_quat_tensor"],
+                config=config,
+                device=self.device,
             )
         except Exception as exc:
             raise RuntimeError(f"[HoverEnv] failed to initialize lidar sensor: {exc}") from exc
-
-    def _rebuild_lidar_mesh_if_needed(self, env_ids):
-        if self.lidar_sensor is None:
-            return
-        if not env_ids_include_zero(env_ids):
-            return
-
-        vertices, faces = self._build_lidar_vertices_faces_env0()
-        self.lidar_wp_mesh, mesh_ids = self._create_warp_mesh_from_vertices_faces(vertices, faces)
-
-        self.lidar_sensor.mesh_ids = mesh_ids
-        self.lidar_sensor.env["mesh_ids"] = mesh_ids
-        self.lidar_sensor.graph = None
-        self.lidar_sensor.capture()
-        self._invalidate_lidar_scan_cache()
-
-    def _update_lidar_mesh(self):
-        if self.lidar_sensor is None or self.lidar_wp_mesh is None:
-            return
-        if not getattr(self, "enable_dynamic_obstacles", False) or self.num_dynamic_obstacles == 0:
-            return
-        if not hasattr(self, "_lidar_vertex_tensor") or self._lidar_vertex_tensor is None:
-            return
-
-        num_static_verts = int(getattr(self, "_lidar_static_vertex_count", 4))
-
-        for i in range(self.num_dynamic_obstacles):
-            pos = self.dyn_obs_state[i]
-            local_verts = self.dyn_obs_local_verts_torch[i]
-            world_verts = local_verts + pos.unsqueeze(0)
-            vert_offset = num_static_verts + i * 8
-            self._lidar_vertex_tensor[vert_offset : vert_offset + 8] = world_verts
-
-        self.lidar_wp_mesh.refit()
 
     def _compute_lidar_sensor_pose(self):
         base_rot = quat_to_R(self.base_quat)
         sensor_offset = self.lidar_sensor_translation.view(1, 3, 1).expand(self.num_envs, -1, -1)
         sensor_pos = self.base_pos + torch.bmm(base_rot, sensor_offset).squeeze(-1)
-        sensor_quat = self._quat_genesis_to_warp(self.base_quat)
+        sensor_quat = self._quat_wxyz_to_xyzw(self.base_quat)
         return sensor_pos, sensor_quat
 
     def _invalidate_lidar_scan_cache(self):
         self._lidar_cache_valid = False
-        self._lidar_points_cache = None
         self._lidar_distances_cache = None
 
     def _has_lidar_scan_cache(self):
         return bool(getattr(self, "_lidar_cache_valid", False))
 
-    def _refresh_lidar_scan(self, update_mesh=True):
+    def _refresh_lidar_scan(self, env_ids=None):
         if self.lidar_sensor is None:
             return None, None
-
-        if update_mesh:
-            self._update_lidar_mesh()
 
         sensor_pos, sensor_quat = self._compute_lidar_sensor_pose()
         self.lidar_sensor.lidar_positions_tensor[:] = sensor_pos
@@ -314,10 +168,10 @@ class LidarMixin:
 
         # Reset scans consume zero simulated time. Early termination may
         # shorten a control period, so use the actual physics clock.
-        previous = getattr(self, '_scan_step', self.global_step_counter)
+        previous = getattr(self, "_scan_step", self.global_step_counter)
         self.lidar_sensor.env_dt = (self.global_step_counter - previous) * self.dt
         self._scan_step = self.global_step_counter
-        point_cloud, distances = self.lidar_sensor.update()
+        point_cloud, distances = self.lidar_sensor.update(env_ids)
 
         dist_tensor = distances
         if dist_tensor.dim() == 4:
@@ -329,9 +183,8 @@ class LidarMixin:
         elif dist_tensor.dim() > 3:
             dist_tensor = dist_tensor.reshape(self.num_envs, -1)
 
-        self._lidar_points_cache = point_cloud
         self._lidar_distances_cache = dist_tensor
-        self._lidar_cache_valid = True
+        self._lidar_cache_valid = env_ids is None
         return point_cloud, dist_tensor
 
     def _reshape_lidar_distances_to_flat(self, dist: torch.Tensor) -> torch.Tensor:
@@ -348,9 +201,7 @@ class LidarMixin:
             raise RuntimeError("Lidar sensor ray vectors are unavailable.")
         ray_vectors = wp.to_torch(self.lidar_sensor.ray_vectors)
         if ray_vectors.dim() < 2:
-            raise RuntimeError(
-                f"Invalid lidar ray_vectors shape: {tuple(ray_vectors.shape)}."
-            )
+            raise RuntimeError(f"Invalid lidar ray_vectors shape: {tuple(ray_vectors.shape)}.")
         dirs = ray_vectors.reshape(-1, 3).to(device=self.device, dtype=torch.float32)
         norms = torch.norm(dirs, dim=1, keepdim=True).clamp(min=1e-6)
         return dirs / norms
@@ -362,21 +213,21 @@ class LidarMixin:
             self.history_k,
             self.lidar_num_rays,
             device=self.device,
-            dtype=gs.tc_float,
+            dtype=torch.float32,
         )
         self._lidar_hist_sensor_pos = torch.zeros(
             self.num_envs,
             self.history_k,
             3,
             device=self.device,
-            dtype=gs.tc_float,
+            dtype=torch.float32,
         )
         self._lidar_hist_sensor_quat = torch.zeros(
             self.num_envs,
             self.history_k,
             4,
             device=self.device,
-            dtype=gs.tc_float,
+            dtype=torch.float32,
         )
         self._lidar_hist_valid = torch.zeros(
             self.num_envs,
@@ -384,10 +235,13 @@ class LidarMixin:
             device=self.device,
             dtype=torch.bool,
         )
-        self._lidar_hist_head = torch.zeros(self.num_envs, device=self.device, dtype=gs.tc_int)
-        # Reserve patterns for reset scans between scheduled ticks. A reset
-        # frame expires after K regular ticks, even if other envs keep resetting.
-        self._ray_capacity = (self.history_k + 1) * (1 + self.history_sample_interval // self.hold_steps)
+        self._lidar_hist_head = torch.zeros(self.num_envs, device=self.device, dtype=torch.int32)
+        if abs(self.lidar_sensor.update_dt - self.history_sample_interval * self.dt) > 1e-8:
+            raise ValueError("History frequency must match the lidar scan frequency")
+        if self.history_sample_interval % self.hold_steps:
+            raise ValueError("Lidar period must be a multiple of the policy step")
+        self._ray_capacity = self.history_k + 1
+        self._saved_phase = None
         self._last_history_step = None
         self._lidar_hist_ray_dirs = torch.zeros(
             self._ray_capacity,
@@ -396,19 +250,23 @@ class LidarMixin:
             device=self.device,
             dtype=torch.float32,
         )
-        self._lidar_hist_ray_valid = torch.zeros(self._ray_capacity, device=self.device, dtype=torch.bool)
+        self._lidar_hist_ray_valid = torch.zeros(
+            self._ray_capacity, device=self.device, dtype=torch.bool
+        )
         self._lidar_hist_ray_ref = torch.zeros(
             self.num_envs,
             self.history_k,
             device=self.device,
-            dtype=gs.tc_int,
+            dtype=torch.int32,
         )
 
     def _initialize_lidar_runtime_buffers(self):
         if self.lidar_sensor is None:
             return
         if not self._has_lidar_scan_cache():
-            self._refresh_lidar_scan(update_mesh=True)
+            self._refresh_lidar_scan()
+            if self.base_pos.is_cuda:
+                self.lidar_sensor.capture()
 
         dist_flat = self._reshape_lidar_distances_to_flat(self._lidar_distances_cache)
         ray_dirs = self._get_ray_dirs_sensor_frame_from_sensor()
@@ -421,18 +279,21 @@ class LidarMixin:
         self._allocate_lidar_history_buffers(num_rays)
 
     def _ensure_lidar_runtime_buffers(self):
-        if getattr(self, "_lidar_hist_ranges", None) is None or int(getattr(self, "lidar_num_rays", 0)) <= 0:
+        if (
+            getattr(self, "_lidar_hist_ranges", None) is None
+            or int(getattr(self, "lidar_num_rays", 0)) <= 0
+        ):
             self._initialize_lidar_runtime_buffers()
 
     def _get_lidar_distances(self) -> torch.Tensor:
         if self.lidar_sensor is None:
             raise RuntimeError(
                 "Lidar sensor is required but not initialized. "
-                "point_rl training requires strict real lidar data."
+                "Training requires simulated lidar ranges."
             )
 
         if not self._has_lidar_scan_cache():
-            self._refresh_lidar_scan(update_mesh=True)
+            self._refresh_lidar_scan()
 
         dist = self._lidar_distances_cache
         # Task-level near-field range used by legacy flat-distance consumers.
@@ -447,9 +308,11 @@ class LidarMixin:
 
     def _get_lidar_min_distance_m(self) -> torch.Tensor:
         if self.lidar_sensor is None:
-            return torch.full((self.num_envs,), float("inf"), device=self.device, dtype=gs.tc_float)
+            return torch.full(
+                (self.num_envs,), float("inf"), device=self.device, dtype=torch.float32
+            )
         if not self._has_lidar_scan_cache():
-            self._refresh_lidar_scan(update_mesh=True)
+            self._refresh_lidar_scan()
         dist = self._reshape_lidar_distances_to_flat(self._lidar_distances_cache)
         dist = torch.nan_to_num(
             dist,
@@ -505,11 +368,12 @@ class LidarMixin:
         num_sectors: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Reduce per-ray distances into per-sector unknown/max and nearest/min tensors."""
-        d_unknown = torch.zeros(
-            (batch_size, num_sectors), device=self.device, dtype=torch.float32
-        )
+        d_unknown = torch.zeros((batch_size, num_sectors), device=self.device, dtype=torch.float32)
         d_near = torch.full(
-            (batch_size, num_sectors), float("inf"), device=self.device, dtype=torch.float32
+            (batch_size, num_sectors),
+            float("inf"),
+            device=self.device,
+            dtype=torch.float32,
         )
 
         flat_idx_all = flat_idx_all.to(torch.long)
@@ -546,7 +410,7 @@ class LidarMixin:
         no_hit_threshold: float | None = None,
         distance_cap_m: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Convert history lidar hits into current-body-frame endpoints.
+        """Convert history lidar hits into episode-frame endpoints.
 
         Inputs are batched by history-slot pairs:
           hist_ranges    [S, R]
@@ -554,7 +418,7 @@ class LidarMixin:
           hist_quat_xyzw [S, 4]
           hist_ray_dirs  [S, R, 3]
           curr_pos       [S, 3]
-          curr_rot_t     [S, 3, 3] (world->current-body)
+          curr_rot_t     [S, 3, 3] (world->episode)
         """
         if no_hit_threshold is None:
             no_hit_threshold = float(self.no_hit_threshold)
@@ -632,12 +496,7 @@ class LidarMixin:
 
         count = int(hist_slots.numel())
         curr_pos = self.base_pos[env_id].to(torch.float32).view(1, 3).expand(count, 3)
-        curr_rot_t = (
-            quat_to_R(self.base_quat[env_id].unsqueeze(0))
-            .to(torch.float32)
-            .transpose(1, 2)
-            .expand(count, 3, 3)
-        )
+        curr_rot_t = self.local_to_world[env_id].T.expand(count, 3, 3)
 
         return {
             "hist_ranges": self._lidar_hist_ranges[env_id, hist_slots, :total_rays],
@@ -733,7 +592,7 @@ class LidarMixin:
         nearest_points_world = None
         if include_world_points:
             curr_pos = self.base_pos[env_id].to(torch.float32)
-            curr_rot = quat_to_R(self.base_quat[env_id].unsqueeze(0)).to(torch.float32).squeeze(0)
+            curr_rot = self.local_to_world[env_id]
             nearest_points_world = torch.matmul(
                 nearest_points_body, curr_rot.transpose(0, 1)
             ) + curr_pos.view(1, 3)
@@ -756,66 +615,77 @@ class LidarMixin:
             return
         last = self._last_history_step
         regular = last is None or self.global_step_counter - last >= self.history_sample_interval
-        missing = ~self._lidar_hist_valid.any(dim=1)
-        if not regular and not missing.any():
-            return
-
-        if not self._has_lidar_scan_cache():
-            self._refresh_lidar_scan(update_mesh=True)
-
-        self._ensure_lidar_runtime_buffers()
-        dist = self._reshape_lidar_distances_to_flat(self._lidar_distances_cache)
-        ray_dirs = self._get_ray_dirs_sensor_frame_from_sensor()
-
-        total_rays = int(getattr(self, "lidar_num_rays", dist.shape[1]))
-        if dist.shape[1] != total_rays:
-            self._allocate_lidar_history_buffers(dist.shape[1])
-            total_rays = int(self.lidar_num_rays)
-            self._lidar_hist_valid[:] = False
-            self._lidar_hist_ray_valid[:] = False
-            self._lidar_hist_head[:] = 0
-
-        if int(ray_dirs.shape[0]) != total_rays:
-            raise RuntimeError(
-                f"Lidar ray count mismatch at history push: "
-                f"dist={total_rays}, ray_dirs={int(ray_dirs.shape[0])}."
-            )
-        self._ray_dirs_sensor_frame = ray_dirs
-        dist = torch.nan_to_num(
-            dist,
-            nan=self.no_hit_threshold,
-            posinf=self.no_hit_threshold,
-            neginf=0.0,
-        ).clamp(0.0, self.no_hit_threshold)
-        dist = dist[:, :total_rays]
-
-        sensor_pos, sensor_quat = self._compute_lidar_sensor_pose()
-        env_ids = torch.arange(self.num_envs, device=self.device)
-        if regular or missing.all():
+        if regular:
+            env_ids = torch.arange(self.num_envs, device=self.device)
             self._last_history_step = self.global_step_counter
         else:
-            env_ids = env_ids[missing]
-        head = self._lidar_hist_head[env_ids].to(torch.long)
-        used = torch.zeros_like(self._lidar_hist_ray_valid)
-        used[self._lidar_hist_ray_ref[self._lidar_hist_valid].long()] = True
-        ray_slot_t = (~used).long().argmax()
-        self._lidar_hist_ray_dirs[ray_slot_t] = ray_dirs
-        self._lidar_hist_ray_valid[ray_slot_t] = True
-        self._lidar_hist_ranges[env_ids, head] = dist[env_ids]
-        self._lidar_hist_sensor_pos[env_ids, head] = sensor_pos[env_ids]
-        self._lidar_hist_sensor_quat[env_ids, head] = sensor_quat[env_ids]
-        ray_slot_ref_t = ray_slot_t.to(self._lidar_hist_ray_ref.dtype)
-        self._lidar_hist_ray_ref[env_ids, head] = ray_slot_ref_t
+            env_ids = (~self._lidar_hist_valid.any(dim=1)).nonzero().flatten()
+            if not len(env_ids):
+                return
+        if not self._has_lidar_scan_cache():
+            self._refresh_lidar_scan(None if regular else env_ids)
+        dist = self._reshape_lidar_distances_to_flat(self._lidar_distances_cache)
+        if not regular:
+            dist = dist.index_select(0, env_ids)
+        dist = torch.nan_to_num(
+            dist, nan=self.no_hit_threshold, posinf=self.no_hit_threshold, neginf=0.0
+        ).clamp_(0, self.no_hit_threshold)
+        head = self._lidar_hist_head[env_ids].long()
+        # At most one distinct scan pattern per sensor interval. Reset scans
+        # within that interval use the same immutable snapshot of the rays.
+        phase = self.global_step_counter // self.history_sample_interval
+        ray_slot = phase % self._ray_capacity
+        if phase != getattr(self, "_saved_phase", None):
+            self._saved_phase = phase
+            self._ray_dirs_sensor_frame = self._get_ray_dirs_sensor_frame_from_sensor()
+            self._lidar_hist_ray_dirs[ray_slot] = self._ray_dirs_sensor_frame
+            self._lidar_hist_ray_valid[ray_slot] = True
+        self._lidar_hist_ranges[env_ids, head] = dist
+        self._lidar_hist_sensor_pos[env_ids, head] = self.lidar_sensor.lidar_positions_tensor[
+            env_ids
+        ]
+        self._lidar_hist_sensor_quat[env_ids, head] = self.lidar_sensor.lidar_quat_tensor[env_ids]
+        self._lidar_hist_ray_ref[env_ids, head] = ray_slot
         self._lidar_hist_valid[env_ids, head] = True
-        self._lidar_hist_head[env_ids] = torch.remainder(head + 1, self.history_k).to(self._lidar_hist_head.dtype)
+        self._lidar_hist_head[env_ids] = ((head + 1) % self.history_k).int()
 
+    def _project_cuda(self, curr_rot_t, curr_pos):
+        # Compose the rigid transform once per scan instead of twice per ray.
+        rot = curr_rot_t[:, None]
+        rotations = rot @ self._quat_xyzw_to_rotmat(self._lidar_hist_sensor_quat)
+        offsets = (rot @ (self._lidar_hist_sensor_pos - curr_pos[:, None]).unsqueeze(-1)).squeeze(
+            -1
+        )
+        refs = self._lidar_hist_ray_ref
+        valid = self._lidar_hist_valid & self._lidar_hist_ray_valid[refs.long()]
+        refs = refs.masked_fill(~valid, -1)
+        far = curr_pos.new_zeros((self.num_envs, self.sector_az_bins * self.sector_el_bins))
+        near = torch.full_like(far, float("inf"))
+        wp.launch(
+            project_history,
+            dim=tuple(self._lidar_hist_ranges.shape),
+            inputs=[
+                wp.from_torch(self._lidar_hist_ranges),
+                wp.from_torch(self._lidar_hist_ray_dirs, dtype=wp.vec3),
+                wp.from_torch(refs),
+                wp.from_torch(rotations, dtype=wp.mat33),
+                wp.from_torch(offsets, dtype=wp.vec3),
+                float(self.no_hit_threshold),
+                float(self.distance_cap_m),
+                wp.from_torch(near),
+                wp.from_torch(far),
+            ],
+            device=str(curr_pos.device),
+            stream=wp.stream_from_torch(torch.cuda.current_stream(curr_pos.device)),
+        )
+        return torch.where(torch.isfinite(near), near, self.unknown_base - far).clamp_(
+            0, self.unknown_base
+        )
 
     def _get_lidar_sector_features(self) -> torch.Tensor:
         if self.lidar_sensor is None:
             raise RuntimeError("Lidar sensor is required for sector representation.")
         self._ensure_lidar_runtime_buffers()
-        if not self._has_lidar_scan_cache():
-            self._refresh_lidar_scan(update_mesh=True)
         self._push_lidar_history_if_sample_tick()
 
         num_sectors = self.sector_az_bins * self.sector_el_bins
@@ -834,9 +704,10 @@ class LidarMixin:
         # Chunk envs to keep memory bounded while vectorizing env x history work.
         env_chunk_size = max(1, int(getattr(self, "lidar_env_chunk_size", 256)))
         curr_pos = self.base_pos.to(torch.float32)
-        curr_rot = quat_to_R(self.base_quat).to(torch.float32)
-        curr_rot_t = curr_rot.transpose(1, 2)
+        curr_rot_t = self.local_to_world.mT
 
+        if curr_pos.is_cuda:
+            return self._project_cuda(curr_rot_t, curr_pos)
         for env_start in range(0, self.num_envs, env_chunk_size):
             env_end = min(self.num_envs, env_start + env_chunk_size)
             env_slice = slice(env_start, env_end)
@@ -866,7 +737,9 @@ class LidarMixin:
                 no_hit_threshold=no_hit_threshold,
                 distance_cap_m=distance_cap_m,
             )
-            idx_all = self._vectors_to_sector_idx_body(endpoint_body.reshape(-1, 3)).reshape_as(endpoint_dist)
+            idx_all = self._vectors_to_sector_idx_body(endpoint_body.reshape(-1, 3)).reshape_as(
+                endpoint_dist
+            )
             # Flattened index for 2D scatter: env_local * num_sectors + sector_idx.
             flat_idx_all = (e_local.unsqueeze(1) * num_sectors + idx_all).reshape(-1)
             endpoint_dist_flat = endpoint_dist.reshape(-1)
@@ -889,45 +762,9 @@ class LidarMixin:
 
         return sector_obs
 
-    def _visualize_lidar_from_cache(self):
-        if not self.enable_lidar_vis:
-            return
-        if not self._has_lidar_scan_cache() or self._lidar_points_cache is None:
-            return
-
-        episode_step = int(self.episode_length_buf[0].item())
-        if episode_step % self.lidar_vis_stride != 0:
-            return
-
-        points_tensor = self._lidar_points_cache
-        if points_tensor.dim() == 5:
-            points = points_tensor[0, 0].reshape(-1, 3)
-        elif points_tensor.dim() == 4:
-            points = points_tensor[0].reshape(-1, 3)
-        else:
-            points = points_tensor.reshape(-1, 3)
-
-        dists = self._lidar_distances_cache[0].reshape(-1)
-        valid_mask = (dists > 0.1) & (dists < self.lidar_sensor_max_range_m)
-        if valid_mask.sum() == 0:
-            return
-
-        points = points[valid_mask]
-        if points.shape[0] > self.lidar_max_points:
-            sample_idx = torch.randperm(points.shape[0], device=points.device)[: self.lidar_max_points]
-            points = points[sample_idx]
-
-        self.scene.clear_debug_objects()
-        self.scene.draw_debug_spheres(
-            poss=points,
-            radius=self.lidar_point_radius,
-            color=(0.1, 0.9, 0.3, 0.7),
-        )
-
     def _update_and_visualize_lidar(self):
         if self.lidar_sensor is None:
             return
 
         if not self._has_lidar_scan_cache():
-            self._refresh_lidar_scan(update_mesh=True)
-        self._visualize_lidar_from_cache()
+            self._refresh_lidar_scan()

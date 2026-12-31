@@ -2,6 +2,8 @@ import torch
 import torch.nn as nn
 from einops.layers.torch import Rearrange
 
+from ..spec import AZIMUTH_BINS, ELEVATION_BINS, STATE_DIM
+
 
 class BetaActor(nn.Module):
     def __init__(self, action_dim: int) -> None:
@@ -34,19 +36,30 @@ class GaussianActor(nn.Module):
 
 class SectorCNN(nn.Sequential):
     """Azimuth wraps at +/- pi. Elevation has two distinct poles."""
+
     def __init__(self):
         layers = []
         for cin, cout in ((1, 8), (8, 16), (16, 32)):
-            layers.extend([nn.CircularPad2d((0, 0, 2, 2)),
-                           nn.Conv2d(cin, cout, (5, 3), stride=2, padding=(0, 1)), nn.ELU()])
-        super().__init__(Rearrange('b (a e) -> b 1 a e', a=80, e=40), *layers,
-                         nn.Flatten(), nn.Linear(32*10*5, 128), nn.LayerNorm(128))
+            layers.extend(
+                [
+                    nn.CircularPad2d((0, 0, 2, 2)),
+                    nn.Conv2d(cin, cout, (5, 3), stride=2, padding=(0, 1)),
+                    nn.ELU(),
+                ]
+            )
+        super().__init__(
+            Rearrange("b (a e) -> b 1 a e", a=AZIMUTH_BINS, e=ELEVATION_BINS),
+            *layers,
+            nn.Flatten(),
+            nn.Linear(32 * 10 * 5, 128),
+            nn.LayerNorm(128),
+        )
 
 
 class HistoryEncoder(nn.Module):
     def __init__(self):
         super().__init__()
-        self.state_proj = nn.Linear(17, 128)
+        self.state_proj = nn.Linear(STATE_DIM, 128)
         self.gru = nn.GRUCell(128, 128)
 
     def forward(self, images, states, valid):

@@ -5,6 +5,7 @@ from collections import deque
 import torch
 
 from ..config import RunnerConfig
+from ..spec import CONTROL_MODE
 from ..storage.rollout_storage import RolloutStorage
 
 
@@ -32,11 +33,16 @@ class OnPolicyRunner:
         self._max_episode_length = getattr(self.env, "max_episode_length", float("inf"))
         self._rewbuffer = deque(maxlen=100)
         self._lenbuffer = deque(maxlen=100)
-        self._cur_reward_sum = torch.zeros(self._num_envs, dtype=torch.float, device=self.cfg.device)
-        self._cur_episode_length = torch.zeros(self._num_envs, dtype=torch.float, device=self.cfg.device)
+        self._cur_reward_sum = torch.zeros(
+            self._num_envs, dtype=torch.float, device=self.cfg.device
+        )
+        self._cur_episode_length = torch.zeros(
+            self._num_envs, dtype=torch.float, device=self.cfg.device
+        )
 
         self._tot_timesteps = 0
         self._tot_time = 0
+        self._timed_iterations = 0
         self._episode_metric_buffers = {}
         self._last_collect_stats = {}
         self.strict_finite_monitor = True
@@ -97,35 +103,52 @@ class OnPolicyRunner:
         # Handle episode completion
         done_mask = (dones > 0).view(-1).nonzero(as_tuple=False).flatten()
         if len(done_mask) > 0:
-            for idx in done_mask.tolist():
-                if idx < len(self._cur_reward_sum):
-                    self._rewbuffer.append(self._cur_reward_sum[idx].item())
-                    self._lenbuffer.append(self._cur_episode_length[idx].item())
-                    self._cur_reward_sum[idx] = 0
-                    self._cur_episode_length[idx] = 0
+            self._rewbuffer.extend(self._cur_reward_sum[done_mask].tolist())
+            self._lenbuffer.extend(self._cur_episode_length[done_mask].tolist())
+            self._cur_reward_sum[done_mask] = 0
+            self._cur_episode_length[done_mask] = 0
 
-            # Pull per-episode reward components if env exposes them.
-            raw_env_getter = getattr(self.env, "raw_env", None)
-            raw_env = raw_env_getter() if callable(raw_env_getter) else None
-            extras = getattr(raw_env, "extras", {}) if raw_env is not None else {}
-            episode_extras = extras.get("episode", {}) if isinstance(extras, dict) else {}
-            if isinstance(episode_extras, dict):
-                for key, value in episode_extras.items():
-                    if key not in self._episode_metric_buffers:
-                        self._episode_metric_buffers[key] = deque(maxlen=100)
-                    try:
-                        self._episode_metric_buffers[key].append(float(value))
-                    except Exception:
-                        pass
+            raw = self.env.raw_env()
+            episode = getattr(raw, "extras", {}).get("episode", {})
+            # Transfer metrics together. Each row represents one finished episode.
+            columns = {}
+            for key, value in episode.items():
+                values = torch.as_tensor(value, device=done_mask.device).flatten()
+                if len(values) == 1 and len(done_mask) > 1 and key.endswith("_rate"):
+                    flags = raw.termination_reasons.get(key.removesuffix("_rate"))
+                    if flags is not None:
+                        values = flags[done_mask].float()
+                if len(values) == len(done_mask):
+                    columns[key] = values
+                elif len(values):
+                    self._episode_metric_buffers.setdefault(key, deque(maxlen=100)).extend(
+                        values.tolist()
+                    )
+            if columns:
+                rows = torch.stack(list(columns.values()))[:, -100:].tolist()
+                for key, values in zip(columns, rows):
+                    self._episode_metric_buffers.setdefault(key, deque(maxlen=100)).extend(values)
 
     def collect(self):
-        self.storage.clear()
+        raw = self.env.raw_env()
+        self.storage.begin(raw, self.cfg.num_steps_per_env)
         obs = self._last_obs
         self.policy.train()
-        for _ in range(self.cfg.num_steps_per_env):
+        # Encodings must never outlive the policy weights or normalization statistics.
+        cache = {}
+        for t in range(self.cfg.num_steps_per_env):
             with torch.no_grad():
-                td = self.policy.act(obs.clone(), deterministic=False)
+                td = self.policy.act(
+                    obs.clone(recurse=False), cache=cache, slot=t % self.storage.stride
+                )
                 env_out = self.env.step(td)
+                timeout_value = torch.zeros_like(td["state_value"])
+                if raw.timeout_observation is not None:
+                    ids, final = raw.timeout_observation
+                    timeout_value[ids] = self.policy.value(final["observation"])
+                    raw.timeout_observation = None
+                    del final
+                td["timeout_value"] = timeout_value
 
             transition = td.detach()
             next_td = env_out["next"].detach()
@@ -141,12 +164,14 @@ class OnPolicyRunner:
                 except Exception:
                     missing.append(".".join(key))
             if missing:
-                raise RuntimeError(f"OnPolicyRunner.collect missing required keys: {', '.join(missing)}")
+                raise RuntimeError(
+                    f"OnPolicyRunner.collect missing required keys: {', '.join(missing)}"
+                )
 
             self.storage.add(transition)
-            obs = transition["next"]
+            obs = next_td.select("observation")
         self._last_obs = obs
-        return self.storage.as_tensordict()
+        return self.storage.finish()
 
     def learn(self):
         start = time.time()
@@ -162,6 +187,7 @@ class OnPolicyRunner:
         self._iter += 1
         self._tot_timesteps += self.cfg.num_steps_per_env * self._num_envs
         self._tot_time += collection_time + learn_time
+        self._timed_iterations += 1
 
         # Log info
         self.log(info, collection_time, learn_time)
@@ -169,7 +195,11 @@ class OnPolicyRunner:
         return info
 
     def log(self, info, collection_time=0.0, learn_time=0.0, width=80, pad=35):
-        fps = int(self.cfg.num_steps_per_env * self._num_envs / (collection_time + learn_time)) if (collection_time + learn_time) > 0 else 0
+        fps = (
+            int(self.cfg.num_steps_per_env * self._num_envs / (collection_time + learn_time))
+            if (collection_time + learn_time) > 0
+            else 0
+        )
 
         # Build info string
         str_header = f" \033[1m Learning iteration {self._iter}/{self.cfg.max_iterations} \033[0m "
@@ -179,11 +209,12 @@ class OnPolicyRunner:
         log_parts.append(f"{'#' * width}")
         log_parts.append(f"{str_header.center(width, ' ')}")
         log_parts.append("")
-        log_parts.append(f"{'Computation:':>{pad}} {fps:.0f} steps/s (collection: {collection_time:.3f}s, learning: {learn_time:.3f}s)")
+        log_parts.append(
+            f"{'Computation:':>{pad}} {fps:.0f} steps/s (collection: {collection_time:.3f}s, learning: {learn_time:.3f}s)"
+        )
 
         # Policy info
         actor_loss = info.get("actor_loss", 0.0)
-        surrogate_loss = info.get("surrogate_loss", actor_loss)
         critic_loss = info.get("critic_loss", 0.0)
         entropy = info.get("entropy", 0.0)
         feature_grad_norm = info.get("feature_grad_norm", 0.0)
@@ -192,7 +223,15 @@ class OnPolicyRunner:
         skipped_update = info.get("skipped_update", 0.0)
 
         log_parts.append(f"{'Policy loss:':>{pad}} {actor_loss:.4f}")
-        log_parts.append(f"{'Surrogate loss:':>{pad}} {surrogate_loss:.4f}")
+        diagnostics = (
+            "approx_kl",
+            "clip_fraction",
+            "explained_var",
+            "action_saturation",
+            "action_std",
+        )
+        for key in diagnostics:
+            log_parts.append(f"{key + ':':>{pad}} {info[key]:.5f}")
         log_parts.append(f"{'Value function loss:':>{pad}} {critic_loss:.4f}")
         log_parts.append(f"{'Entropy:':>{pad}} {entropy:.4f}")
         log_parts.append(f"{'Feature grad norm:':>{pad}} {feature_grad_norm:.4f}")
@@ -220,8 +259,8 @@ class OnPolicyRunner:
         log_parts.append(f"{'Total time:':>{pad}} {self._tot_time:.2f}s")
 
         # ETA
-        if self._iter > 0:
-            eta = self._tot_time / self._iter * (self.cfg.max_iterations - self._iter)
+        if self._timed_iterations > 0:
+            eta = self._tot_time / self._timed_iterations * (self.cfg.max_iterations - self._iter)
             log_parts.append(f"{'ETA:':>{pad}} {eta:.1f}s")
 
         log_parts.append(f"{'#' * width}")
@@ -231,7 +270,9 @@ class OnPolicyRunner:
         if self._tb_writer is not None:
             step = self._iter
             self._tb_writer.add_scalar("Loss/actor", float(actor_loss), step)
-            self._tb_writer.add_scalar("Loss/surrogate", float(surrogate_loss), step)
+            for key, value in info.items():
+                if key in diagnostics or key.startswith("action_"):
+                    self._tb_writer.add_scalar(f"Policy/{key}", value, step)
             self._tb_writer.add_scalar("Loss/critic", float(critic_loss), step)
             self._tb_writer.add_scalar("Loss/entropy", float(entropy), step)
             self._tb_writer.add_scalar("Loss/skipped_update", float(skipped_update), step)
@@ -250,11 +291,6 @@ class OnPolicyRunner:
                         self._tb_writer.add_scalar(tag, float(sum(values) / len(values)), step)
             self._tb_writer.flush()
 
-    def reset_rollout(self):
-        self._last_obs = self.env.reset()
-        self._cur_reward_sum.zero_()
-        self._cur_episode_length.zero_()
-
     def save(self, path: str):
         dirpath = os.path.dirname(path)
         if dirpath:
@@ -263,42 +299,41 @@ class OnPolicyRunner:
             "policy_state_dict": self.policy.state_dict(),
             "optimizer_state_dict": self.policy.optimizer.state_dict(),
             "iteration": self._iter,
+            "total_timesteps": self._tot_timesteps,
+            "total_time": self._tot_time,
+            "timed_iterations": self._timed_iterations,
             "policy_api_version": getattr(self.policy, "policy_api_version", None),
         }
         if hasattr(self.policy, "arch_version"):
             ckpt["arch_version"] = self.policy.arch_version
-        raw = getattr(self.env, 'raw_env', lambda: None)()
-        if hasattr(raw, 'curriculum_state'):
-            ckpt['curriculum'] = raw.curriculum_state()
+        raw = getattr(self.env, "raw_env", lambda: None)()
+        if hasattr(raw, "env_cfg"):
+            ckpt["control_mode"] = raw.env_cfg.get("control_mode", CONTROL_MODE)
         torch.save(
             ckpt,
             path,
         )
 
     def load(self, path: str):
-        ckpt = torch.load(path, map_location=self.cfg.device)
-        expected_api = getattr(self.policy, "policy_api_version", None)
-        ckpt_api = ckpt.get("policy_api_version", None)
-        expected_arch = getattr(self.policy, "arch_version", None)
-        ckpt_arch = ckpt.get("arch_version", None)
-        if expected_api is not None and ckpt_api != expected_api:
-            raise RuntimeError(
-                f"Checkpoint policy_api_version mismatch: expected {expected_api}, got {ckpt_api}. "
-                "Legacy checkpoints are not supported by the current policy API; retraining is required."
-            )
-        if expected_arch is not None and ckpt_arch != expected_arch:
-            raise RuntimeError(
-                f"Checkpoint arch_version mismatch: expected {expected_arch}, got {ckpt_arch}. "
-                "Legacy checkpoints are not supported by the current network; retraining is required."
-            )
+        ckpt = torch.load(path, map_location=self.cfg.device, weights_only=True)
+        if hasattr(self.policy, "validate_checkpoint"):
+            self.policy.validate_checkpoint(ckpt)
+        raw = getattr(self.env, "raw_env", lambda: None)()
+        if hasattr(raw, "env_cfg"):
+            from utils.control import validate_mode
+
+            validate_mode(ckpt, raw.env_cfg)
         self.policy.load_state_dict(ckpt["policy_state_dict"])
         if "optimizer_state_dict" in ckpt and hasattr(self.policy, "optimizer"):
             self.policy.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         self._iter = ckpt.get("iteration", 0)
-        raw = getattr(self.env, 'raw_env', lambda: None)()
-        if 'curriculum' in ckpt and hasattr(raw, 'restore_curriculum'):
-            raw.restore_curriculum(ckpt['curriculum'])
-            self.reset_rollout()
+        self._tot_timesteps = ckpt.get(
+            "total_timesteps", self._iter * self.cfg.num_steps_per_env * self._num_envs
+        )
+        self._tot_time = ckpt.get("total_time", 0.0)
+        self._timed_iterations = ckpt.get("timed_iterations", 0)
+        if "total_timesteps" not in ckpt:
+            print("Legacy checkpoint: estimating historical steps using current rollout size.")
 
     def close(self):
         if self._tb_writer is not None:

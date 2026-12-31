@@ -1,51 +1,38 @@
 # drones_nav_genesis
 
-[English Documentation](README.md)
+[English](README.md) · [安装与评估](INSTALL_zh.md)
 
-## 四旋翼三维导航
+用 PPO 训练四旋翼穿过障碍区，飞到指定目标。策略根据雷达、机体状态和相对目标位置决定三轴速度。底层速度控制器和 PID 混控器将指令换算成四个电机的转速，由 Genesis 模拟 [drone_ex1](assets/drone_ex1/drone_ex1.urdf) 的飞行。控制器看不到障碍物和路线。
 
-在 Genesis 中用 PPO 训练四旋翼飞向指定终点。无人机需要绕开散布在不同高度的障碍物，在高难度地图中还要先越过低墙，再从横梁下方穿过。策略只使用 Mid360 雷达、机体状态和相对目标信息。训练与评估均无需全局地图、A* 或中间航点。
+## 训练和回放
 
-按[安装指南](INSTALL_zh.md)配置环境，在仓库根目录运行一次 CPU 短训练和评估。
+按[安装说明](INSTALL_zh.md)准备好环境后，在项目根目录执行以下命令。
 
-~~~bashpython drones_train.py --device cpu -e smoke -B 4 --max_iterations 5 --seed 42
-python drones_eval.py --device cpu -e smoke --ckpt 5 --headless --num_episodes 2
+~~~bash
+conda activate drones_nav_genesis
+python drones_train.py
 ~~~
 
-训练结果保存在 `logs/smoke_<时间戳>/`。以上命令用于检查仿真、训练与权重加载流程。仓库未附预训练权重，尚未验证策略收敛或实机飞行性能。
+默认使用 1024 个并行环境，训练 600 轮，每轮每个环境采集 32 个策略步。训练种子为 42，地图种子为 0。模型和配置保存在 `logs/` 下。将下方的 `RUN` 换成训练输出的目录名，即可在另一张地图上看一次飞行。
 
-- [安装、GPU 训练、断点恢复与评估](INSTALL_zh.md)
-- [环境配置](config/envs/navigation.yaml) 和 [PPO 配置](config/train/navigation.yaml)
+~~~bash
+python drones_eval.py logs/RUN/model_600.pt --terrain-seed 57 --count 1 --batches 1 --view
+~~~
 
-## 时序策略
+## 策略如何控制无人机
 
-每个决策时刻取当前扇区图与状态，另取过去 500、400、300、200、100 ms 的五组观测。每组为 17 维状态、3200 维扇区图和 1 个有效标记。各扇区图本身已融合多次扫描，相邻图有重叠。重置只清空对应实例的历史，空帧跳过 GRU 更新。每条 PPO 样本都保留完整窗口，打乱批次时仍在窗口内部按时序反向传播。每次从零隐状态重算窗口，计算与显存开销随窗口增长。
+[雷达](envs/lidar/)每秒扫描 10 次，每次生成 2 万条射线，最近 5 次扫描重投影成 80 × 40 的距离图。策略读取 21 维状态、当前距离图和 5 帧间隔 100 毫秒的历史观测。Actor 和 Critic 共享雷达编码器，各自用 GRU 处理历史。
 
-Actor 和 Critic 各有独立 CNN、GRU 和融合层。同一分支各时刻共享 CNN，方位轴环形填充。历史图特征加状态投影后经 GRUCell 输出 128 维记忆，与当前图特征 128 维和状态 17 维拼为 273 维。Actor 输出四维 Beta 动作分布，Critic 输出标量价值。
+每个回合开始时，水平坐标系的前方对准目标，之后方向保持固定。策略每秒给出 50 次三轴速度指令，单轴范围为 ±4 米/秒。Genesis 每秒推进 500 个物理步。
 
-## 地图和课程
+## 地图和任务
 
-并行实例共享 40 × 10 × 4.5 米的三维地图与雷达网格，起终点各自随机。方箱、有限高圆柱、球和圆锥混合排列，每批候选位置中四分之一贴地，其余随机悬空。物理接触关闭，500 Hz 检测半径 0.2 米的机体球与实体的三维相交，安全奖励使用相同的表面距离。控制 50 Hz，15 秒超时，目标阈值 0.5 米。
+每张 [40 × 40 米的静态地图](envs/scenario/terrain.py)有 280 根高柱、32 根横梁、35 个球和 35 个圆锥。各环境共享地图，每次重置时独立从 16384 对连通的起终点中抽样并加入扰动。起终点之间的直线有高柱阻挡。连通性检查只用于生成任务，策略拿不到路线或航点。
 
-1. 保持 4 个障碍，沿 x 方向的目标带上沿相对 -19.1 米依次推进 3、6、12、22、30、38.5 米。目标带宽 0.5 米，目标高度范围从 0.8～1.2 米逐步扩展到 0.8～3.6 米。
-2. 维持最远目标，将障碍数量依次增至 12、24、40、64、88。总数包含横跨全宽的两类障碍。12 个起加入顶高 2.15 米的低墙，24 个起再加入下沿 1.85 米的悬空横梁。机体中心须先升至 2.35 米以上，再降到 1.65 米以下。
-3. 每轮训练结束检查最近 512 个完成回合，成功率至少 80% 晋级并清空窗口。晋级或每 100 轮更换地图并重置所有实例。手动重置和被换图中断的回合不计入窗口。
+每个物理步都用半径 0.2 米的机体包围球检查碰撞。距离目标小于 0.5 米即到达，35.2 秒超时。更换地图种子可以检查泛化能力。参数见[环境配置](config/envs/navigation.yaml)和 [PPO 配置](config/train/navigation.yaml)。
 
-生成器保护完整起终点横带以及连接两带的随机折线。以膨胀的三维轴对齐包围盒覆盖每个障碍，逐段检查路线，沿线为半径 0.2 米的机体留出额外 0.2 米净空。放置失败会报错。策略看不到这条折线。保证范围限于默认静态地图的几何连通性，飞行时限、控制能力和策略成功率需通过独立评测确认。
-
-地图测试使用独立的分离轴判断，覆盖 11 档课程各 100 个种子。CPU 仿真测试核对实体尺寸、越墙与下穿的碰撞和奖励。
-
-## 传感器扩展
-
-Mid360 每帧 20,000 条射线，历史 10 Hz、5 帧，聚合到 80 × 40 扇区。环境重置时立即产生首帧。可在 envs/scenario/observations.py 的 ObsSpec 与 _build_obs_tensordict 中接入双目或深度观测，同时更新策略编码器和 drones_train.py 中的输入检查。当前未启用相机导航。
-
-## 致谢
-
-- [Genesis](https://github.com/Genesis-Embodied-AI/genesis-world)
-- [LidarSensor](LidarSensor/)
-- [point_rl](point_rl/) (NavRL PPO)
-- [TorchRL](point_rl/vendor/rl/LICENSE) 和 [TensorDict](point_rl/vendor/tensordict/LICENSE)
+v3 策略使用三维速度动作，旧版四维动作模型需要重新训练。这里的验证仅覆盖仿真飞行。
 
 ## 许可证
 
-本项目的原创代码和文档采用 [MIT 许可证](LICENSE)。第三方代码与资源保留各自的许可条款。
+原创代码与文档采用 [MIT 许可证](LICENSE)。[TensorDict](point_rl/vendor/tensordict/LICENSE)、[TorchRL](point_rl/vendor/rl/LICENSE) 等第三方代码和资产遵循各自的许可。无人机模型的来源、修改与许可见[模型说明](assets/drone_ex1/NOTICE.md)。项目使用 [Genesis](https://github.com/Genesis-Embodied-AI/genesis-world)、[Warp](https://github.com/NVIDIA/warp) 和 [PyTorch](https://pytorch.org/)。

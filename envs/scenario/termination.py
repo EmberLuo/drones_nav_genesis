@@ -2,18 +2,13 @@ import torch
 
 
 class TerminationMixin:
-    def _compute_done(
-        self,
-        dyn_obs_collision: torch.Tensor,
-        static_obs_collision: torch.Tensor | None = None,
-    ):
+    def _compute_done(self, static_obs_collision: torch.Tensor):
         """Compute step termination masks.
 
         Crash terminations:
           - XY out-of-bounds
           - too low relative to goal / close to ground
           - optionally too high relative to goal (configurable)
-          - dynamic obstacle collision
           - static obstacle collision
 
         Unpenalized terminations:
@@ -29,7 +24,6 @@ class TerminationMixin:
         max_rel_x = float(term.get("max_rel_x", 8.0))
         max_rel_y = float(term.get("max_rel_y", 8.0))
         max_rel_z = float(term.get("max_rel_z", 2.0))
-        min_height = float(term.get("min_height", 0.1))
 
         attitude_as_crash = bool(term.get("attitude_as_crash", True))
         rel_z_high_as_crash = bool(term.get("rel_z_high_as_crash", False))
@@ -49,7 +43,7 @@ class TerminationMixin:
         #   rel_z > +max_rel_z => drone too low
         rel_z_too_high = self.rel_pos[:, 2] < -max_rel_z
         rel_z_too_low = self.rel_pos[:, 2] > max_rel_z
-        close_to_ground = self.base_pos[:, 2] < min_height
+        close_to_ground = self.base_pos[:, 2] < self.floor_z
 
         # 绝对世界坐标边界检查
         world_boundary_cfg = term.get("world_boundary", {})
@@ -60,13 +54,19 @@ class TerminationMixin:
             y_max = float(world_boundary_cfg.get("y_max", float("inf")))
             world_x_violation = (self.base_pos[:, 0] < x_min) | (self.base_pos[:, 0] > x_max)
             world_y_violation = (self.base_pos[:, 1] < y_min) | (self.base_pos[:, 1] > y_max)
-            above_ceiling = self.base_pos[:, 2] > world_boundary_cfg['z_max'] - self.static_collision_drone_radius
+            above_ceiling = self.base_pos[:, 2] > self.ceiling_z
             world_boundary_violation = world_x_violation | world_y_violation | above_ceiling
         else:
             world_boundary_violation = torch.zeros_like(pitch_over)
 
-        if static_obs_collision is None:
-            static_obs_collision = torch.zeros_like(dyn_obs_collision)
+        if world_boundary_cfg.get("enable", False) and getattr(self, "report_boundary_axes", False):
+            self.boundary_axes = dict(
+                x_low=self.base_pos[:, 0] < x_min,
+                x_high=self.base_pos[:, 0] > x_max,
+                y_low=self.base_pos[:, 1] < y_min,
+                y_high=self.base_pos[:, 1] > y_max,
+                ceiling=above_ceiling,
+            )
 
         # Combined checks.
         attitude_violation = pitch_over | roll_over
@@ -87,7 +87,9 @@ class TerminationMixin:
         attitude_penalized_termination = attitude_violation if attitude_as_crash else zeros
         attitude_unpenalized_termination = attitude_violation if not attitude_as_crash else zeros
         rel_z_too_high_penalized_termination = rel_z_too_high if rel_z_high_as_crash else zeros
-        rel_z_too_high_unpenalized_termination = rel_z_too_high if not rel_z_high_as_crash else zeros
+        rel_z_too_high_unpenalized_termination = (
+            rel_z_too_high if not rel_z_high_as_crash else zeros
+        )
 
         ang_vel_unpenalized_termination = ang_vel_violation
 
@@ -97,7 +99,6 @@ class TerminationMixin:
             | rel_z_too_low
             | rel_z_too_high_penalized_termination
             | close_to_ground
-            | dyn_obs_collision
             | static_obs_collision
             | attitude_penalized_termination
         )
@@ -115,7 +116,6 @@ class TerminationMixin:
             "rel_z_too_high": rel_z_too_high,
             "rel_z_too_low": rel_z_too_low,
             "close_to_ground": close_to_ground,
-            "dynamic_collision": dyn_obs_collision,
             "static_collision": static_obs_collision,
             "attitude_violation": attitude_violation,
             "xy_violation": xy_violation,
@@ -132,6 +132,7 @@ class TerminationMixin:
             "unpenalized_termination": unpenalized_termination_mask,
         }
 
+        self.termination_reasons.update(getattr(self, "boundary_axes", {}))
         self.crash_condition = crash_mask
 
         # Too-high reset is terminal but excluded from crash penalty.

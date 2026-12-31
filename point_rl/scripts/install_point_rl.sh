@@ -9,8 +9,7 @@ bash "${ROOT_DIR}/scripts/build_vendor_extensions.sh"
 
 echo "[point_rl] Step 2/2: install point_rl"
 python -m pip uninstall -y point-rl >/dev/null 2>&1 || true
-python -m pip uninstall -y navrl-rl >/dev/null 2>&1 || true
-python -m pip install -e "${ROOT_DIR}"
+python -m pip install --no-build-isolation --no-deps -e "${ROOT_DIR}"
 
 echo "[point_rl] Final sanity check"
 POINT_RL_ROOT="${ROOT_DIR}" python - <<'PY'

@@ -38,4 +38,3 @@ class BaseEnvAdapter(ABC):
     @abstractmethod
     def raw_env(self) -> Any:
         raise NotImplementedError
-

@@ -4,6 +4,7 @@ from torchrl.data import CompositeSpec, UnboundedContinuousTensorSpec
 
 from point_rl import OnPolicyRunner, PPO, PPOConfig, RunnerConfig
 from point_rl.adapters import TorchRLEnvAdapter
+from point_rl.spec import ACTION_DIM, HISTORY_DIM, HISTORY_LEN, LIDAR_DIM, STATE_DIM
 
 
 class DummyEnv:
@@ -12,18 +13,36 @@ class DummyEnv:
     def __init__(self, num_envs=2, device="cpu"):
         self.num_envs = int(num_envs)
         self.device = torch.device(device)
-        self._state_dim = 17
-        self._lidar_dim = PPO.LIDAR_VECTOR_DIM
-        self._history_shape = (5, 3218)
+        self._state_dim = STATE_DIM
+        self._lidar_dim = LIDAR_DIM
+        self._history_shape = (HISTORY_LEN, HISTORY_DIM)
+        self.hold_steps = 10
+        self.global_step_counter = 0
+        self.history_stride = 5
+        self._policy_lags = torch.arange(HISTORY_LEN, 0, -1, device=device) * self.history_stride
+        self._policy_frames = torch.zeros(
+            num_envs, HISTORY_LEN * self.history_stride + 1, HISTORY_DIM, device=device
+        )
+        self.timeout_observation = None
+        self.extras = {}
+        self.termination_reasons = {}
 
         self.observation_spec = CompositeSpec(
             {
                 "observation": CompositeSpec(
                     {
-                        "state": UnboundedContinuousTensorSpec((self._state_dim,), device=device),
-                        "lidar": UnboundedContinuousTensorSpec((self._lidar_dim,), device=device),
-                        "history": UnboundedContinuousTensorSpec(self._history_shape, device=device),
-                    }
+                        "state": UnboundedContinuousTensorSpec(
+                            (self.num_envs, self._state_dim), device=device
+                        ),
+                        "lidar": UnboundedContinuousTensorSpec(
+                            (self.num_envs, self._lidar_dim), device=device
+                        ),
+                        "history": UnboundedContinuousTensorSpec(
+                            (self.num_envs, *self._history_shape), device=device
+                        ),
+                    },
+                    shape=[self.num_envs],
+                    device=device,
                 )
             },
             shape=[self.num_envs],
@@ -31,7 +50,9 @@ class DummyEnv:
         )
         self.action_spec = CompositeSpec(
             {
-                "action": UnboundedContinuousTensorSpec((4,), device=device),
+                "action": UnboundedContinuousTensorSpec(
+                    (self.num_envs, ACTION_DIM), device=device
+                ),
             },
             shape=[self.num_envs],
             device=device,
@@ -54,7 +75,7 @@ class DummyEnv:
         return self._obs()
 
     def step(self, action_td: TensorDict) -> TensorDict:
-        _ = action_td
+        self.global_step_counter += self.hold_steps
         next_obs = self._obs()
         next_obs.set("reward", torch.rand(self.num_envs, 1, device=self.device))
         terminated = torch.zeros(self.num_envs, 1, dtype=torch.bool, device=self.device)

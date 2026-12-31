@@ -20,11 +20,11 @@ fi
 
 echo "[point_rl] Installing tensordict with C++ extension..."
 python -m pip uninstall -y tensordict >/dev/null 2>&1 || true
-python -m pip install --no-deps --force-reinstall "${VENDOR_DIR}/tensordict"
+python -m pip install --no-build-isolation --no-deps --force-reinstall "${VENDOR_DIR}/tensordict"
 
 echo "[point_rl] Installing torchrl with C++ extension..."
 python -m pip uninstall -y torchrl >/dev/null 2>&1 || true
-python -m pip install --no-deps --force-reinstall "${VENDOR_DIR}/rl"
+python -m pip install --no-build-isolation --no-deps --force-reinstall "${VENDOR_DIR}/rl"
 
 echo "[point_rl] Verifying compiled extensions..."
 python - <<'PY'

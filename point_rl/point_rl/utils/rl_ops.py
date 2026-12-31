@@ -9,7 +9,9 @@ class ValueNorm(nn.Module):
     def __init__(self, input_shape: Union[int, Iterable], beta=0.995, epsilon=1e-5) -> None:
         super().__init__()
         self.input_shape = (
-            torch.Size(input_shape) if isinstance(input_shape, Iterable) else torch.Size((input_shape,))
+            torch.Size(input_shape)
+            if isinstance(input_shape, Iterable)
+            else torch.Size((input_shape,))
         )
         self.epsilon = epsilon
         self.beta = beta
@@ -61,7 +63,9 @@ class EmpiricalNormalization(nn.Module):
     def __init__(self, input_shape: Union[int, Iterable], epsilon=1e-5) -> None:
         super().__init__()
         self.input_shape = (
-            torch.Size(input_shape) if isinstance(input_shape, Iterable) else torch.Size((input_shape,))
+            torch.Size(input_shape)
+            if isinstance(input_shape, Iterable)
+            else torch.Size((input_shape,))
         )
         self.epsilon = float(epsilon)
         self.register_buffer("count", torch.tensor(0.0))
@@ -87,13 +91,15 @@ class EmpiricalNormalization(nn.Module):
         m2 = m_a + m_b + delta.pow(2) * self.count * batch_count / tot_count.clamp(min=1.0)
         new_var = m2 / tot_count.clamp(min=1.0)
 
+        if not (torch.isfinite(new_mean) & torch.isfinite(new_var)).all():
+            raise FloatingPointError("Non-finite observation statistics")
         self.mean.copy_(new_mean)
         self.var.copy_(new_var.clamp(min=self.epsilon))
         self.count.copy_(tot_count)
 
     def forward(self, x: torch.Tensor):
         assert x.shape[-len(self.input_shape) :] == self.input_shape
-        return (x - self.mean) / torch.sqrt(self.var.clamp(min=self.epsilon))
+        return ((x - self.mean) / torch.sqrt(self.var.clamp(min=self.epsilon))).clamp(-10, 10)
 
 
 class GAE(nn.Module):
@@ -110,13 +116,20 @@ class GAE(nn.Module):
         terminated: torch.Tensor,
         value: torch.Tensor,
         next_value: torch.Tensor,
+        *,
+        done: torch.Tensor | None = None,
     ):
         num_steps = terminated.shape[1]
         advantages = torch.zeros_like(reward)
-        not_done = 1 - terminated.float()
+        bootstrap = 1 - terminated.float()
+        not_done = 1 - (terminated if done is None else done).float()
         gae = 0
         for step in reversed(range(num_steps)):
-            delta = reward[:, step] + self.gamma * next_value[:, step] * not_done[:, step] - value[:, step]
+            delta = (
+                reward[:, step]
+                + self.gamma * next_value[:, step] * bootstrap[:, step]
+                - value[:, step]
+            )
             advantages[:, step] = gae = delta + (self.gamma * self.lmbda * not_done[:, step] * gae)
         returns = advantages + value
         return advantages, returns

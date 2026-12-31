@@ -1,48 +1,5 @@
-# Environment Adapters
+# Environment adapter
 
-`point_rl` keeps PPO environment-agnostic. Simulator/framework details are isolated in adapters.
+`TorchRLEnvAdapter` wraps an environment with `num_envs`, `device`, `observation_spec` and `action_spec`. The v3 TensorDict contains a batch of `observation` records with `state[21]`, `lidar[3200]` and `history[5, 3222]`. Each history row ends with a validity flag. The policy sends `action[3]`. A step returns `next` with a new observation, reward, done, terminated and truncated.
 
-## Hard data contract (`isaac-training` aligned)
-
-`BaseEnvAdapter.step(action_td)` must return a transition `TensorDict` that always contains a complete `next` subtree.
-
-Required keys:
-
-- `("next", "observation", "state")`
-- `("next", "observation", "lidar")`
-- `("next", "observation", "history")`
-- `("next", "reward")`
-- `("next", "done")`
-- `("next", "terminated")`
-- `("next", "truncated")`
-
-Missing keys raise `RuntimeError` immediately.
-
-## TorchRLEnvAdapter
-
-Use this for `torchrl`-compatible environments (including Isaac/OmniDrones transformed environments).
-
-```python
-from point_rl.adapters import TorchRLEnvAdapter
-
-adapter = TorchRLEnvAdapter(env)
-```
-
-Requirements:
-
-- `env.reset()` and `env.step()` return `TensorDict`-compatible outputs.
-- `env.step()` output must already satisfy the complete `next` contract above.
-- `env` provides `observation_spec`, `action_spec`, `num_envs`, and `device`.
-
-## Custom adapters
-
-If your simulator is not TensorDict-native, implement an adapter by subclassing `BaseEnvAdapter`.
-
-Required methods/properties:
-
-- `reset() -> TensorDict`
-- `step(action_td) -> TensorDict` (must satisfy the complete `next` contract)
-- `observation_spec`
-- `action_spec`
-- `num_envs`
-- `device`
+[RolloutStorage](../point_rl/storage/rollout_storage.py) stores each frame once. It reads the raw environment’s circular `_policy_frames` buffer and `_policy_lags` at the start of a rollout. The policy tick is `global_step_counter // hold_steps`. The five lags use multiples of `history_stride`. Clear only the rows that reset. On timeout, expose the final observation and its row indices in `timeout_observation` before returning the reset observation. See [the step pipeline](../../envs/scenario/step_pipeline.py).

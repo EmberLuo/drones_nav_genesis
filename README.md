@@ -1,49 +1,36 @@
 # drones_nav_genesis
 
-[中文文档](README_zh.md)
+[中文](README_zh.md) · [Installation and evaluation](INSTALL.md)
 
-## 3D quadrotor navigation
+Train a quadrotor to reach a goal in a cluttered 3D scene. A PPO policy chooses three velocity components from LiDAR, vehicle state and the relative goal. A velocity controller and a PID mixer send four motor speeds to the [drone_ex1](assets/drone_ex1/drone_ex1.urdf) model in Genesis. The controller has no access to obstacles or routes.
 
-Train a quadrotor with PPO in Genesis to reach a single goal among obstacles at different heights. On harder maps, the drone must climb over a wall and then dive under a beam. The policy uses local Mid360 LiDAR scans, vehicle state and the relative goal. Training and evaluation require no global map, A* planner or intermediate waypoints.
+## Train and watch
 
-Follow the [installation guide](INSTALL.md), then run a short CPU training and evaluation from the repository root.
+After [setup](INSTALL.md), run these commands from the project root.
 
-~~~bashpython drones_train.py --device cpu -e smoke -B 4 --max_iterations 5 --seed 42
-python drones_eval.py --device cpu -e smoke --ckpt 5 --headless --num_episodes 2
+~~~bash
+conda activate drones_nav_genesis
+python drones_train.py
 ~~~
 
-The run is saved under `logs/smoke_<timestamp>/`. These commands check simulation, training and checkpoint loading. No pretrained weights are included. Policy convergence and real-world flight have yet to be validated.
+The default run uses 1,024 parallel environments, 600 iterations, 32 policy steps per environment per iteration, training seed 42 and terrain seed 0. Checkpoints and their configuration go in `logs/`. To watch one episode, replace `RUN` with the run directory printed by training.
 
-- [Installation, GPU training, checkpoint recovery and evaluation](INSTALL.md)
-- [Environment settings](config/envs/navigation.yaml) and [PPO settings](config/train/navigation.yaml)
+~~~bash
+python drones_eval.py logs/RUN/model_600.pt --terrain-seed 57 --count 1 --batches 1 --view
+~~~
 
-## CNN + GRU policy
+## What the policy sees
 
-At 50 Hz, the policy commands collective thrust and three body rates. It reads the current observation and five past observations sampled at 100 ms intervals, from 500 ms ago to 100 ms ago. Each past observation contains 17 state values, 3,200 LiDAR bins and a validity flag. Resetting one drone clears only its history. The GRU skips invalid frames and starts from zero for each window, so PPO can shuffle windows while preserving frame order.
+The [sensor](envs/lidar/) casts 20,000 procedural rays at 10 Hz. Five scans are reprojected into an 80 × 40 range image. The policy uses 21 state values, the current image and five past observations spaced 100 ms apart. Actor and critic share the scan encoder and use separate GRUs. The 50 Hz policy outputs velocities up to ±4 m/s per axis in a level frame aligned to the initial goal. Genesis advances at 500 Hz.
 
-The actor and critic each have their own CNN, GRU and fusion layers. Within each branch, all frames share the same CNN with circular padding along the azimuth axis. The GRU combines past scan features with projected states. Its 128 outputs join the current 128 CNN features and 17 state values to form a 273-dimensional input. The actor predicts four Beta distributions and the critic estimates a scalar value.
+## Tasks
 
-## Map and curriculum
+Each [40 × 40 m map](envs/scenario/terrain.py) contains 280 tall posts, 32 horizontal beams, 35 spheres and 35 cones. Each environment independently samples a start and goal from 16,384 connected pairs and adds jitter. A tall post blocks the direct line. Connectivity is used only to generate tasks. No route or waypoint is passed to the policy.
 
-Parallel environments share a 40 × 10 × 4.5 m map with independent start and goal samples. Boxes, cylinders, spheres and cones sit on the ground or hang in the air. The simulator checks a 0.2 m body sphere against obstacle surfaces at 500 Hz. Episodes time out after 15 seconds. The goal tolerance is 0.5 m.
+At each physics step the simulator checks a 0.2 m vehicle sphere against the shared obstacle geometry. A flight succeeds within 0.5 m of the goal and times out after 35.2 seconds. Change the terrain seed to measure generalization. See the [environment](config/envs/navigation.yaml) and [PPO](config/train/navigation.yaml) settings.
 
-1. With four obstacles, the longitudinal goal distance increases from 3 to 38.5 m across six stages. The target altitude range expands from 0.8–1.2 m to 0.8–3.6 m.
-2. The obstacle count rises to 12, 24, 40, 64 and 88. A wall appears at 12 obstacles and a beam at 24. The drone center must rise above 2.35 m and then descend below 1.65 m.
-3. A success rate of at least 80% over 512 completed episodes advances the curriculum. The map changes on promotion or every 100 iterations. Interrupted episodes do not count.
-
-The [map generator](envs/scenario/navigation_map.py) checks a route between the start and goal regions against inflated obstacle bounds, reserving 0.2 m of extra clearance. The policy never sees this route. Geometric connectivity alone cannot guarantee that the drone will finish within the time limit.
-
-## LiDAR observations
-
-The simulated Mid360 samples 20,000 rays per scan at 10 Hz. Each 80 × 40 range image combines up to five scans in the current body frame. Consecutive images in the GRU window therefore share raw scans. The first scan is available at reset. See [scan processing](envs/scenario/lidar.py) and [observation history](envs/scenario/observations.py) for details. The recording camera provides no policy input.
-
-## Credits
-
-- [Genesis](https://github.com/Genesis-Embodied-AI/genesis-world)
-- [LidarSensor](LidarSensor/)
-- [point_rl](point_rl/) (NavRL PPO)
-- [TorchRL](point_rl/vendor/rl/LICENSE) and [TensorDict](point_rl/vendor/tensordict/LICENSE)
+The v3 policy requires a three-action checkpoint. Older four-action models require retraining. Flight tests here cover simulation only.
 
 ## License
 
-Original code and documentation are released under the [MIT License](LICENSE). Third-party code and assets retain their respective licenses.
+Original code and documentation use the [MIT License](LICENSE). Third-party code and assets retain their licenses, including [TensorDict](point_rl/vendor/tensordict/LICENSE) and [TorchRL](point_rl/vendor/rl/LICENSE). See the [drone model credits and licenses](assets/drone_ex1/NOTICE.md). The simulator uses [Genesis](https://github.com/Genesis-Embodied-AI/genesis-world), [Warp](https://github.com/NVIDIA/warp) and [PyTorch](https://pytorch.org/).

@@ -1,6 +1,5 @@
-from ._vendor import _VENDOR_ROOT  # noqa: F401
 from .algorithms.ppo import PPO
-from .config import PPOConfig, RunnerConfig, ActorConfig, CriticConfig
+from .config import ActorConfig, CriticConfig, PPOConfig, RunnerConfig
 from .runner.on_policy_runner import OnPolicyRunner
 
 __all__ = [
@@ -11,4 +10,3 @@ __all__ = [
     "ActorConfig",
     "CriticConfig",
 ]
-

@@ -1,32 +1,22 @@
 env_cfg:
+  control_mode: velocity
   sim:
+    backend: genesis
     dt: 0.002
     substeps: 1
     constraint_solver: newton
     enable_collision: false
     enable_joint_limit: false
+  scene:
+    camera_pos: [-2.6, -2.6, 4.5]
+    camera_fov: 55
+    refresh_rate: 50
   episode:
-    length_s: 15.0
+    length_s: 35.2
     at_target_threshold: 0.5
-    respawn_mode: uniform
-    respawn_pos_x_range:
-    - -19.4
-    - -18.9
-    respawn_pos_y_range:
-    - -3.8
-    - 3.8
-    respawn_pos_z_range:
-    - 0.8
-    - 1.2
-    respawn_avoid_static_obstacles: true
-    respawn_static_margin: 0.3
-    respawn_margin: 0.5
-    respawn_max_attempts: 64
-    respawn_dynamic_clearance: 0.8
-    min_goal_distance_m: 1.0
   init_state:
     base_pos:
-    - -19.5
+    - -15.5
     - 0.0
     - 1.0
     base_quat:
@@ -41,22 +31,18 @@ env_cfg:
     rel_z_high_as_crash: true
     ang_vel_term_enable: false
     min_height: 0.2
-    max_rel_x: 45.0
-    max_rel_y: 10.0
+    max_rel_x: 60.0
+    max_rel_y: 60.0
     max_rel_z: 4.5
     world_boundary:
       enable: true
-      x_min: -20.0
-      x_max: 20.0
-      y_min: -5.0
-      y_max: 5.0
-      z_max: 4.5
+      x_min: -19.0
+      x_max: 19.0
+      y_min: -19.0
+      y_max: 19.0
+      z_max: 4.2
   action:
-    num_actions: 4
     clip_actions: 1.0
-    max_roll_rate: 5.0
-    max_pitch_rate: 5.0
-    max_yaw_rate: 3.0
     control_hz: 50.0
     hold_steps: 10
     simulate_action_latency: false
@@ -76,107 +62,18 @@ env_cfg:
         p: 0.1
         i: 0.05
         d: 0.0001
-  scene:
-    show_target: false
-    show_camera: false
-    max_visualize_fps: 60
-    rendered_envs: 3
-    background_color:
-    - 0.9
-    - 0.9
-    - 0.9
-    plane_color:
-    - 0.7
-    - 0.7
-    - 0.7
-    target_color:
-    - 0.3
-    - 0.3
-    - 0.9
-    drone_color:
-    - 1.0
-    - 0.2
-    - 0.2
-    viewer:
-      camera_pos:
-      - 0.0
-      - 7.0
-      - 3.0
-      camera_lookat:
-      - 0.0
-      - 0.0
-      - 2.0
-      camera_fov: 40
-    camera:
-      res:
-      - 1920
-      - 1080
-      pos:
-      - 0.0
-      - 10.0
-      - 3.0
-      lookat:
-      - 0.0
-      - 0.0
-      - 1.5
-      fov: 30
   obstacles:
     static:
-      enable: true
-      enable_shared_map: true
-      resample_shared_map_on_reset: false
-      num_obstacles: 88
-      x_range:
-      - -20.0
-      - 20.0
-      y_range:
-      - -5.0
-      - 5.0
-      inter_obstacle_margin: 0.12
-      shape_mix:
-        radius_range:
-        - 0.25
-        - 0.6
-        height_range:
-        - 0.65
-        - 2.2
-      curriculum:
-        enabled: true
-        mode: goal_distance_then_density
-        goal_distance_stages_m:
-        - 3
-        - 6
-        - 12
-        - 22
-        - 30
-        - 38.5
-        goal_band_width_m: 0.5
-        goal_anchor_x: -19.1
-        density_stages:
-        - 4
-        - 12
-        - 24
-        - 40
-        - 64
-        - 88
-        success_window_episodes: 512
-        promote_threshold: 0.8
-        reset_success_on_promote: true
+      terrain_seed: 0
+      route_margin: 0.2
       collision:
         drone_radius: 0.2
-      map_iterations: 100
-      route_margin: 0.2
-      gates:
-        activate_at:
-        - 12
-        - 24
-        thickness: 0.5
-        wall_top: 2.15
-        beam_bottom: 1.85
-    dynamic:
-      enable: false
   lidar:
-    type: mid360
+    type: procedural_360
+    num_rays: 20000
+    horizontal_fov_deg: 360.0
+    vertical_fov_deg_min: -7.0
+    vertical_fov_deg_max: 52.0
     range: 40.0
     max_range: 45.0
     update_frequency_hz: 10.0
@@ -184,7 +81,7 @@ env_cfg:
     - 0.0
     - 0.0
     - 0.05
-    ground_half_extent: 22.0
+    ground_half_extent: 96.0
     visualize: true
     vis_stride: 2
     max_points: 200
@@ -203,44 +100,29 @@ env_cfg:
       state_xy_norm: 45.0
       state_z_norm: 4.5
       state_vel_scale: 0.1
-    goal_sampling:
-      max_attempts: 40
-      safety_margin: 0.3
-      dynamic_margin_scale: 0.8
-      avoid_static_obstacles: false
     scale_lidar: true
   reward:
     height_range:
     - 0.5
-    - 4.1
-    line_deviation_tolerance: 0.1
-    esdf_k: 2.0
-    esdf_lambda: 1.0
-    v_max: 10.0
+    - 3.5
+    clearance_m: 0.45
+    response_s: 0.15
+    braking_accel: 4.0
+    closing_cost: 4.0
+    v_max: 4.0
     reward_scales:
       target_progress: 2.0
       target_reached: 20.0
-      upright: 0.2
       angular: -0.05
       smooth: -0.05
       safety: 1.0
       vel: 0.1
-      height_penalty: -2.0
+      height_penalty: -6.0
       crash: -15.0
       thrust: -0.05
-    geometry_esdf: true
     discrete_terms:
     - target_progress
     - target_reached
     - crash
   command:
     num_commands: 3
-    pos_x_range:
-    - 18.9
-    - 19.4
-    pos_y_range:
-    - -3.8
-    - 3.8
-    pos_z_range:
-    - 0.8
-    - 3.6

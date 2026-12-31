@@ -77,9 +77,6 @@ if ! command -v conda >/dev/null 2>&1; then
   die "conda is not available in PATH. Install conda and run 'conda init bash' first."
 fi
 
-if [[ ! -d "${ROOT_DIR}/LidarSensor" ]]; then
-  die "Missing required path: ${ROOT_DIR}/LidarSensor"
-fi
 if [[ ! -f "${ROOT_DIR}/point_rl/scripts/install_point_rl.sh" ]]; then
   die "Missing required script: ${ROOT_DIR}/point_rl/scripts/install_point_rl.sh"
 fi
@@ -113,9 +110,9 @@ python -m pip --version
 
 log_stage "install dependencies"
 python -m pip install --upgrade pip setuptools wheel ninja
+python -m pip install "torch==2.10.0"
 python -m pip install genesis-world==1.4.5
-python -m pip install "warp-lang[extras]" taichi yourdfpy pyyaml
-python -m pip install -e "${ROOT_DIR}/LidarSensor"
+python -m pip install "warp-lang==1.11.1" pyyaml scipy trimesh einops tensorboard cloudpickle packaging
 
 log_stage "install point_rl"
 bash "${ROOT_DIR}/point_rl/scripts/install_point_rl.sh"
@@ -130,7 +127,9 @@ modules = [
     "genesis",
     "warp",
     "yaml",
-    "LidarSensor",
+    "scipy",
+    "trimesh",
+    "point_rl",
     "tensordict",
     "torchrl",
     "tensordict._tensordict",
@@ -155,5 +154,5 @@ cat <<EOF
 
 Next:
   conda activate ${ENV_NAME}
-  python drones_train.py -e navigation -B 64 --max_iterations 10
+  python drones_train.py -B 64 --max_iterations 10
 EOF

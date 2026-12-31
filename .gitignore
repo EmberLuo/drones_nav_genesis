@@ -60,6 +60,6 @@ cfgs.pkl
 *.mp4
 !docs/**/*.mp4
 
-# Optional local sensor resources and generated media in vendored docs
-/LidarSensor/LidarSensor/resources/
-/point_rl/vendor/rl/docs/source/_static/img/*.gif
+# Generated during vendored extension builds
+/point_rl/vendor/tensordict/tensordict/version.py
+/point_rl/vendor/rl/torchrl/version.py

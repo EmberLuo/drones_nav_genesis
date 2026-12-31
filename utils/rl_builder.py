@@ -1,12 +1,14 @@
 from point_rl import (
     PPO,
+    OnPolicyRunner,
     PPOConfig,
     RunnerConfig,
-    OnPolicyRunner,
 )
 
 
-def build_policy_and_runner(train_cfg, env_adapter, device="cuda:0", log_dir=None, max_iterations=None):
+def build_policy_and_runner(
+    train_cfg, env_adapter, device="cuda:0", log_dir=None, max_iterations=None
+):
     algo_cfg = train_cfg.get("algorithm", train_cfg)
     runner_cfg_dict = train_cfg.get("runner", {})
 
@@ -18,7 +20,9 @@ def build_policy_and_runner(train_cfg, env_adapter, device="cuda:0", log_dir=Non
         num_learning_epochs=int(algo_cfg.get("num_learning_epochs", 5)),
         num_mini_batches=int(algo_cfg.get("num_mini_batches", 4)),
         use_clipped_value_loss=bool(algo_cfg.get("use_clipped_value_loss", True)),
-        normalize_advantage_per_mini_batch=bool(algo_cfg.get("normalize_advantage_per_mini_batch", False)),
+        normalize_advantage_per_mini_batch=bool(
+            algo_cfg.get("normalize_advantage_per_mini_batch", False)
+        ),
         # Keep legacy aliases synchronized for backward compatibility.
         entropy_loss_coefficient=float(algo_cfg.get("entropy_coef", 0.002)),
         training_epoch_num=int(algo_cfg.get("num_learning_epochs", 5)),
@@ -34,8 +38,10 @@ def build_policy_and_runner(train_cfg, env_adapter, device="cuda:0", log_dir=Non
         skip_nonfinite_update=bool(algo_cfg.get("skip_nonfinite_update", True)),
     )
 
-    runner_max_iterations = int(max_iterations) if max_iterations is not None else int(
-        runner_cfg_dict.get("max_iterations", 800)
+    runner_max_iterations = (
+        int(max_iterations)
+        if max_iterations is not None
+        else int(runner_cfg_dict.get("max_iterations", 800))
     )
     runner_cfg = RunnerConfig(
         num_steps_per_env=int(runner_cfg_dict.get("num_steps_per_env", 100)),

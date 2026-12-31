@@ -1,6 +1,8 @@
 import torch
 from tensordict import TensorDict
-from genesis.utils.geom import quat_to_R
+
+from envs.geom import inv_quat, transform_quat_by_quat
+from point_rl.spec import ACTION_DIM, HISTORY_DIM, HISTORY_LEN, LIDAR_DIM, STATE_DIM
 
 
 class ObsSpec:
@@ -9,7 +11,7 @@ class ObsSpec:
     def __init__(
         self,
         num_envs: int,
-        lidar_sector_dim: int = 3200,
+        lidar_sector_dim: int = LIDAR_DIM,
         device: str = "cpu",
     ):
         self.num_envs = num_envs
@@ -27,11 +29,14 @@ class ObsSpec:
         return TensorDict(
             {
                 ("observation", "state"): torch.zeros(
-                    self.num_envs, 17, dtype=torch.float32, device=target_device
+                    self.num_envs, STATE_DIM, dtype=torch.float32, device=target_device
                 ),
                 ("observation", "lidar"): lidar_zeros,
                 ("observation", "history"): torch.zeros(
-                    self.num_envs, 5, self.lidar_sector_dim + 18, device=target_device
+                    self.num_envs,
+                    HISTORY_LEN,
+                    self.lidar_sector_dim + STATE_DIM + 1,
+                    device=target_device,
                 ),
             },
             batch_size=self.num_envs,
@@ -41,7 +46,7 @@ class ObsSpec:
 class ActionSpec:
     """Action spec with minimal indexing API needed by point_rl."""
 
-    def __init__(self, num_envs: int, action_dim: int = 4):
+    def __init__(self, num_envs: int, action_dim: int = ACTION_DIM):
         self.num_envs = num_envs
         self.action_dim = action_dim
 
@@ -60,54 +65,39 @@ class ActionSpec:
 
 
 class ObservationMixin:
+    def _boundary_ranges(self):
+        """Distance to the flight limits along local +X, +Y, -X and -Y."""
+        if not self.termination_cfg["world_boundary"]["enable"]:
+            return self.base_pos.new_ones((self.num_envs, 4))
+        axes = self.local_to_world[:, :2, :2]
+        directions = torch.cat((axes, -axes), dim=2)
+        xy = self.base_pos[:, :2]
+        to_max = (self.xy_max - xy).unsqueeze(-1)
+        to_min = (xy - self.xy_min).unsqueeze(-1)
+        gaps = torch.where(directions >= 0, to_max, to_min)
+        ranges = (gaps / directions.abs().clamp_min(1e-7)).amin(1)
+        return (ranges / self.distance_cap_m).clamp(0, 1)
+
     def _build_state_obs(self) -> torch.Tensor:
-        """17-D state observation.
-
-        Components (total 17):
-          goal_dir_xy (2): normalised XY direction to goal
-          vel_body    (3): ego-centric velocity in body frame, scaled
-          quat        (4): body attitude quaternion
-          z_norm      (1): height normalised by state_z_norm
-          last_act    (4): last taken action (throttle + bodyrates), in [-1,1]
-          rel_pos     (3): clipped relative position to current goal in world frame
-        """
-        # 1. Normalised XY direction to goal (2D)
-        rel_pos_obs = self.rel_pos.to(torch.float32)
-        rel_pos_xy = rel_pos_obs[:, :2]
-        rel_xy_norm = torch.norm(rel_pos_xy, dim=1, keepdim=True).clamp(min=1e-6)
-        goal_dir_xy = rel_pos_xy / rel_xy_norm                         # [N, 2]
-
-        # 2. Ego-centric velocity in body frame (3D)
-        rotmat = quat_to_R(self.base_quat)                             # [N, 3, 3]
-        rotmat_t = rotmat.transpose(1, 2)                              # [N, 3, 3]
-        vel_body = torch.bmm(rotmat_t, self.base_lin_vel.unsqueeze(-1)).squeeze(-1)  # [N, 3]
-        vel_body_scaled = vel_body * self.state_vel_scale              # [N, 3]
-
-        # 3. Body attitude quaternion (4D)
-        quat = self.base_quat                                           # [N, 4]
-
-        # 4. Normalised height (1D)
-        z_norm = self.base_pos[:, 2:3] / self.state_z_norm            # [N, 1]
-
-        # 5. Last taken action (4D, in [-1, 1])
-        last_act = self.last_actions                                   # [N, 4]
-
-        state_obs_14 = torch.cat(
-            [goal_dir_xy, vel_body_scaled, quat, z_norm, last_act],
+        world_to_local = self.local_to_world.mT
+        rel = (world_to_local @ self.rel_pos.unsqueeze(-1)).squeeze(-1)
+        velocity = (world_to_local @ self.base_lin_vel.unsqueeze(-1)).squeeze(-1)
+        attitude = transform_quat_by_quat(self.base_quat, inv_quat(self.frame_quat))
+        attitude = torch.where(attitude[:, :1] < 0, -attitude, attitude)
+        previous = torch.nn.functional.pad(self.last_actions, (0, 4 - self.num_actions))
+        scaled = torch.cat((rel[:, :2] / self.state_xy_norm, rel[:, 2:] / self.state_z_norm), 1)
+        return torch.cat(
+            (
+                torch.nn.functional.normalize(rel[:, :2], dim=1, eps=1e-6),
+                velocity * self.state_vel_scale,
+                attitude,
+                self.base_pos[:, 2:3] / self.state_z_norm,
+                previous,
+                self._boundary_ranges(),
+                scaled.clamp(-1, 1),
+            ),
             dim=1,
-        )  # [N, 14]
-
-        rel_xy_scale = 1.0 / max(float(self.state_xy_norm), 1e-6)
-        rel_pos_ext = torch.cat(
-            [
-                rel_pos_obs[:, 0:2] * rel_xy_scale,
-                rel_pos_obs[:, 2:3] / self.state_z_norm,
-            ],
-            dim=1,
-        )  # [N, 3]
-        rel_pos_ext = torch.clamp(rel_pos_ext, -1.0, 1.0)
-
-        return torch.cat([state_obs_14, rel_pos_ext], dim=1)  # [N, 17]
+        )
 
     def _policy_history(self, state, lidar):
         # Five strictly previous observations, separated by 100 ms. Keep all
@@ -115,8 +105,8 @@ class ObservationMixin:
         bank = self._policy_frames
         tick = self.global_step_counter // self.hold_steps
         slot = tick % bank.size(1)
-        bank[:, slot, :17] = state
-        bank[:, slot, 17:-1] = lidar
+        bank[:, slot, :STATE_DIM] = state
+        bank[:, slot, STATE_DIM:-1] = lidar
         bank[:, slot, -1] = 1
         indices = (slot - self._policy_lags) % bank.size(1)
         return bank.index_select(1, indices)
@@ -140,9 +130,9 @@ class ObservationMixin:
     def _validate_step_tensordict(self, td: TensorDict, n_envs: int):
         lidar_shape = (n_envs, self.lidar_sector_dim)
         required_keys = {
-            ("next", "observation", "state"): (n_envs, 17),
+            ("next", "observation", "state"): (n_envs, STATE_DIM),
             ("next", "observation", "lidar"): lidar_shape,
-            ("next", "observation", "history"): (n_envs, 5, self.lidar_sector_dim + 18),
+            ("next", "observation", "history"): (n_envs, HISTORY_LEN, HISTORY_DIM),
             ("next", "reward"): (n_envs, 1),
             ("next", "done"): (n_envs, 1),
             ("next", "terminated"): (n_envs, 1),
